@@ -1,0 +1,31 @@
+name: Release
+
+# Push a tag named v<version> and this runs the tests, builds the PengVIn
+# package and attaches x3gps-pengvin-<tag>.zip to a GitHub release.
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unit tests
+        run: scripts/test.sh
+      - name: Build package
+        run: scripts/package.sh
+      - name: Zip package
+        run: |
+          cd dist
+          zip -r "../x3gps-pengvin-${GITHUB_REF_NAME}.zip" x3gps
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" "x3gps-pengvin-${GITHUB_REF_NAME}.zip" \
+            --title "x3GPS for PengVIn $GITHUB_REF_NAME" \
+            --notes "PengVIn mod package for x3GPS $GITHUB_REF_NAME (native Linux port of [x3GPS](https://github.com/Alexr03/x3GPS) 0.3.2). Unzip and copy the \`x3gps\` folder into PengVIn's mods folder, then enable it in the Mods tab."
