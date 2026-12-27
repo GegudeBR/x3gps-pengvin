@@ -319,17 +319,20 @@ void fake_measure(uintptr_t, pengvin_utf8_t text, float scale, float* out_w, flo
 
 struct FakeGame {
     bool waypoint_active = true;
-    bool route_has[3] = {true, true, true};
-    bool route_pending[3] = {false, false, false};
-    float route_len[3] = {0, 0, 0};
-    std::vector<Point> route_points[3];
+    bool route_has[4] = {true, true, true, false};
+    bool route_pending[4] = {false, false, false, false};
+    float route_len[4] = {0, 0, 0, 0};
+    std::vector<Point> route_points[4];
 
     bool ped = false;
     bool in_vehicle = false;
+    bool driver = true; // at the wheel when in a vehicle (else a passenger)
+    float speed = 10.0f;
     float car[3] = {0, 0, 0};
     uint64_t vehicle_handle = 0x222, vehicle_model = 0x333;
     bool is_bicycle = false, is_bike = false;
     float top_speed = 40.0f;
+    std::vector<std::pair<int, bool>> indicators; // left?, on?
 
     std::map<int32_t, Point> blips;
     int32_t helper_handle = 0x77;
@@ -481,18 +484,18 @@ bool fake_call_win64(uintptr_t func, const uint64_t* args, std::size_t argc, uin
     auto arg = [&](int i) { return f->args[i]; };
     const int32_t slot = static_cast<int32_t>(arg(0));
     switch (rva) {
-    case n_has: ret(0, slot >= 0 && slot < 3 && game.route_has[slot] ? 1 : 0); return true;
-    case n_pending: ret(0, slot >= 0 && slot < 3 && game.route_pending[slot] ? 1 : 0); return true;
+    case n_has: ret(0, slot >= 0 && slot < 4 && game.route_has[slot] ? 1 : 0); return true;
+    case n_pending: ret(0, slot >= 0 && slot < 4 && game.route_pending[slot] ? 1 : 0); return true;
     case n_length: {
-        const float len = slot >= 0 && slot < 3 ? game.route_len[slot] : 0.0f;
+        const float len = slot >= 0 && slot < 4 ? game.route_len[slot] : 0.0f;
         ret(0, std::bit_cast<uint32_t>(len));
         return true;
     }
-    case n_count: ret(0, slot >= 0 && slot < 3 ? game.route_points[slot].size() : 0); return true;
+    case n_count: ret(0, slot >= 0 && slot < 4 ? game.route_points[slot].size() : 0); return true;
     case n_point: {
         const int32_t index = *reinterpret_cast<const int32_t*>(arg(1));
         float* at = reinterpret_cast<float*>(arg(2));
-        if (slot < 0 || slot > 2 || index < 0 || static_cast<std::size_t>(index) >= game.route_points[slot].size())
+        if (slot < 0 || slot >= 4 || index < 0 || static_cast<std::size_t>(index) >= game.route_points[slot].size())
             return fail(11);
         const Point& p = game.route_points[slot][index];
         at[0] = p.x;
@@ -554,6 +557,12 @@ bool fake_call_win64(uintptr_t func, const uint64_t* args, std::size_t argc, uin
     case n_top_speed: ret(0, std::bit_cast<uint32_t>(game.top_speed)); return true;
     case n_player_ped: ret(0, game.ped ? 0x111 : 0); ret(1, 0); return true;
     case n_in_vehicle: ret(0, game.in_vehicle ? 1 : 0); return true;
+    case n_vehicle_in: ret(0, game.ped && game.in_vehicle ? game.vehicle_handle : 0); ret(1, 0); return true;
+    case n_seat: ret(0, game.ped && game.in_vehicle && game.driver ? 0x111 : 0); ret(1, 0); return true;
+    case n_speed: ret(0, std::bit_cast<uint32_t>(game.speed)); return true;
+    case n_indicator:
+        game.indicators.emplace_back(static_cast<int>(arg(2)) != 0, static_cast<int>(arg(3)) != 0);
+        return true;
     case n_coords:
         ret(0, static_cast<uint64_t>(std::bit_cast<uint32_t>(game.car[0])) | static_cast<uint64_t>(std::bit_cast<uint32_t>(game.car[1])) << 32);
         ret(1, std::bit_cast<uint32_t>(game.car[2]));
@@ -679,15 +688,33 @@ void reset_route_state()
     g_script_ticked_ms = 0;
     g_ticking = false;
     g_dead = false;
+    g_aside = false;
+    g_take_over = false;
+    g_wheel = Wheel::Unknown;
+    g_vehicle[0] = g_vehicle[1] = 0;
+    g_who_read = 0;
     g_menu_open = false;
+    g_menu_tab = 0;
     g_menu_row = 0;
     g_arrows_dead = false;
     g_arrows_live = false;
+    g_signals_dead = false;
+    g_signalled = 0;
+    g_signalled_on[0] = g_signalled_on[1] = g_signalled_at = 0;
+    g_signal = {};
+    g_turn_n = 0;
+    g_follow = kWaypointSlot;
+    g_own_held = g_mission_held = 0;
+    g_set = ArrowSet{};
     g_colour = -2;
     g_arrows_out = 0;
     g_set_read = g_looked = g_state_read = g_layout_at = g_still_since = g_pulse_step = g_reground_at = 0;
     for (Arrow& a : g_arrows)
         a = Arrow{};
+    for (Arrow& a : g_signs)
+        a = Arrow{};
+    for (Turn& t : g_turns)
+        t = Turn{};
     for (std::size_t i = 0; i < std::size(g_names); ++i) {
         g_names[i] = 0;
         g_names_was[i] = 0;
@@ -707,7 +734,7 @@ void reset_route_state()
     g_start_calls.clear();
     game = FakeGame{};
     game.route_len[0] = 500.0f;
-    game.route_has[0] = game.route_has[2] = true;
+    game.route_has[0] = true;
 }
 
 // Seed the waypoint's route request the way the game's start_route would.
@@ -800,6 +827,8 @@ void test_entry()
         {"avoid_highways", Kind::Choice, 1},  {"minimap_zoom", Kind::Int, 100},  {"minimap_zoom_driving", Kind::Int, 100},
         {"arrows", Kind::Bool, 1},            {"arrows_colour", Kind::Choice, 7}, {"arrows_spacing", Kind::Int, 5},
         {"arrows_distance", Kind::Int, 200},  {"arrows_pulse", Kind::Bool, 1},
+        {"arrows_mission", Kind::Bool, 1},    {"arrows_mission_colour", Kind::Choice, 9},
+        {"turn_signs", Kind::Bool, 1},        {"turn_signals", Kind::Bool, 1},
     };
     for (const ExpectedSetting& e : expected) {
         FakeSetting* s = setting_by_key(e.key);
@@ -826,7 +855,9 @@ void test_entry()
     expect(setting_by_key("arrows_distance") && setting_by_key("arrows_distance")->min == 50 &&
                setting_by_key("arrows_distance")->max == 600 && setting_by_key("arrows_distance")->step == 50,
            "arrow distance range");
-    expect(g_fake_settings.size() == 15, "11 settings and 4 preset buttons are registered");
+    expect(setting_by_key("arrows_mission_colour") && setting_by_key("arrows_mission_colour")->options.size() == 10,
+           "ten mission arrow colours");
+    expect(g_fake_settings.size() == 19, "15 settings and 4 preset buttons are registered");
 
     // The open-menu action.
     expect(g_actions.size() == 1, "one action is registered");
@@ -840,6 +871,29 @@ void test_entry()
     expect(!g_disabled, "the mod is active on a 1.0.2.1 title");
     expect(logs_contain("x3GPS " X3GPS_VERSION " loaded"), "entry logs loaded");
     expect(logs_contain("improving waypoint routes"), "entry logs active");
+
+    // A converted copy of the title (larger in memory) is accepted: the entry code is still checked.
+    setup_host();
+    g_staged.clear();
+    g_stubs.clear();
+    g_stub_addrs.clear();
+    g_fake_settings.clear();
+    g_actions.clear();
+    next_config_id = 1;
+    host.title_image_size = kImageSize + 0x1000;
+    clear_logs();
+    expect(pengvin_mod_entry(&host, &callbacks), "a converted title larger in memory is accepted");
+    expect(g_staged.size() == 2, "entry hooks are still staged on a converted title");
+    expect(logs_contain("converted copy"), "the converted title is logged");
+    expect(!g_disabled, "the mod is active on a converted title");
+    setup_host();
+    g_staged.clear();
+    g_stubs.clear();
+    g_stub_addrs.clear();
+    g_fake_settings.clear();
+    g_actions.clear();
+    next_config_id = 1;
+    pengvin_mod_entry(&host, &callbacks);
 }
 
 void test_route_hook()
@@ -918,7 +972,7 @@ void test_route_hook()
         expect(g_seen.fresh, "a later request for the pin is captured again");
     }
 
-    // A trial request (slot 2) is left completely alone.
+    // A trial request (slot 3) is left completely alone.
     std::array<uint8_t, kRequestBytes> trial{};
     trial[kSlot] = kTrialSlot;
     trial[kRules] = 0xAA;
@@ -967,9 +1021,9 @@ void test_route_planning()
     game.route_has[0] = true, game.route_pending[0] = false;
     game.route_len[0] = 500.0f;
     game.route_points[0] = {{110.0f, 200.0f, 10.0f}};
-    game.route_has[2] = true, game.route_pending[2] = false;
-    game.route_len[2] = 300.0f;
-    game.route_points[2] = {{105.0f, 200.0f, 10.0f}};
+    game.route_has[kTrialSlot] = true, game.route_pending[kTrialSlot] = false;
+    game.route_len[kTrialSlot] = 300.0f;
+    game.route_points[kTrialSlot] = {{105.0f, 200.0f, 10.0f}};
 
     // First tick: fresh waypoint -> baseline.
     on_tick();
@@ -985,7 +1039,7 @@ void test_route_planning()
     expect(!game.stops.empty() && game.stops.back() == kTrialSlot, "the trial slot is stopped first");
     expect(g_start_calls.size() == 1, "one trial route was asked for");
     if (!g_start_calls.empty()) {
-        expect(g_start_calls[0].slot == kTrialSlot, "the trial uses slot 2");
+        expect(g_start_calls[0].slot == kTrialSlot, "the trial uses slot 3");
         expect(g_start_calls[0].show[0] == 0 && g_start_calls[0].show[1] == 0, "trial routes are not drawn");
         expect(g_start_calls[0].blip == game.helper_handle, "the trial goes to the helper blip");
     }
@@ -1036,9 +1090,9 @@ void test_route_planning()
     game.route_has[0] = true, game.route_pending[0] = false;
     game.route_len[0] = 500.0f;
     game.route_points[0] = {{110.0f, 200.0f, 10.0f}};
-    game.route_has[2] = true, game.route_pending[2] = false;
-    game.route_len[2] = 480.0f;
-    game.route_points[2] = {{105.0f, 200.0f, 10.0f}};
+    game.route_has[kTrialSlot] = true, game.route_pending[kTrialSlot] = false;
+    game.route_len[kTrialSlot] = 480.0f;
+    game.route_points[kTrialSlot] = {{105.0f, 200.0f, 10.0f}};
     on_tick();
     on_tick();
     expect(g_phase == Phase::Trial && g_trial == 0, "trials begin");
@@ -1057,9 +1111,9 @@ void test_route_planning()
     game.route_has[0] = true, game.route_pending[0] = false;
     game.route_len[0] = 500.0f;
     game.route_points[0] = {{110.0f, 200.0f, 10.0f}};
-    game.route_has[2] = true, game.route_pending[2] = false;
-    game.route_len[2] = 300.0f;
-    game.route_points[2] = {{105.0f, 200.0f, 10.0f}};
+    game.route_has[kTrialSlot] = true, game.route_pending[kTrialSlot] = false;
+    game.route_len[kTrialSlot] = 300.0f;
+    game.route_points[kTrialSlot] = {{105.0f, 200.0f, 10.0f}};
     on_tick();
     on_tick();
     expect(g_helper != 0 || g_phase == Phase::Trial, "helper set up for the pin");
@@ -1105,8 +1159,11 @@ void test_route_planning()
     clear_logs();
     callbacks.tick(0, 1, 0.016, false);
     expect(g_logs.empty() || (!logs_contain("route 500 m")), "no route work before the player is ready");
+    game.in_vehicle = true;
+    game.driver = true;
+    g_who_read = 0;
     callbacks.tick(0, 2, 0.016, true);
-    expect(g_phase == Phase::Baseline || logs_contain("waypoint 5678"), "the tick works when ready");
+    expect(g_phase == Phase::Baseline || logs_contain("waypoint 5678"), "the tick works when ready and driving");
 }
 
 void test_minimap()
@@ -1201,7 +1258,7 @@ void test_arrows_line_and_icons()
     const uintptr_t slot = 0x710000000000ULL;
     add_region(ptr_addr, 8);
     add_region(manager, 0x40);
-    add_region(slot, 0x1000);
+    add_region(slot, 2 * kGpsSlotSize);
     region_put<uint64_t>(ptr_addr, manager);
     region_put<uint64_t>(manager + kGpsSlots, slot);
     region_put<int32_t>(slot + kGpsCount, 3);
@@ -1210,6 +1267,28 @@ void test_arrows_line_and_icons()
     expect(read_line(1000.0f), "the waypoint route is read from the GPS manager");
     expect(g_line_n == 3, "three route points read");
     expect(near_to(g_line[2].y, 100.0f) && near_to(g_line_at[2], 200.0f), "line points and cumulative length");
+
+    // The game's turns for the slot: count and list.
+    const uintptr_t turn_list = 0x750000000000ULL;
+    add_region(turn_list, 4 * sizeof(GpsTurn));
+    const GpsTurn turns[2] = {{1, 2, 2, kGpsLeft}, {2, 2, 3, kGpsRight}};
+    region_put<uint32_t>(slot + kGpsTurnCount, 2);
+    region_put<uint64_t>(slot + kGpsTurnList, turn_list);
+    fake_write(turn_list, reinterpret_cast<const uint8_t*>(turns), sizeof turns);
+    expect(read_line(1000.0f) && g_turn_n == 2 && g_turns[0].side == 1 && near_to(g_turns[0].s, 100.0f) &&
+               g_turns[1].keep && near_to(g_turns[1].s, 200.0f),
+           "the waypoint's turns are read from the slot's turn list");
+
+    // A mission's slot (slot 1) sits kGpsSlotSize after the waypoint's.
+    const uintptr_t mission = slot + kGpsSlotSize;
+    region_put<int32_t>(mission + kGpsCount, 3);
+    const float mission_pts[3][4] = {{0, 0, 0, 0}, {0, 100, 0, 0}, {100, 100, 0, 0}};
+    fake_write(mission + kGpsPoints, reinterpret_cast<const uint8_t*>(mission_pts), sizeof mission_pts);
+    g_follow = kMissionSlot;
+    expect(read_line(1000.0f) && g_line_n == 3 && near_to(g_line[1].y, 100.0f),
+           "a mission's route is read from slot 1");
+    g_follow = kWaypointSlot;
+    expect(read_line(1000.0f) && near_to(g_line[1].x, 100.0f), "the waypoint's route is back from slot 0");
 
     // Icon slots memory for lay()/ours()/take().
     add_region(host.title_base + kIconSlotsRva, kIconSlots * kIconSlot);
@@ -1240,6 +1319,18 @@ void test_arrows_line_and_icons()
     take(a);
     expect(a.slot == -1 && g_arrows_out == 0, "take() frees the arrow");
     expect(game.icon_removes.size() == 1 && game.icon_removes[0].first == game.icon_slot, "the icon is removed from the game");
+
+    // A floating sign over the first turn: icon size kSignSize, anchored at the turn.
+    Arrow s;
+    s.slot = -1;
+    const std::size_t numbers_before = game.icon_numbers.size();
+    expect(lay_sign(s, g_turns[0]), "lay_sign creates a chevron over the turn");
+    expect(s.slot >= 0 && s.side == 1 && near_to(s.anchor.y, 0.0f) && near_to(s.anchor.x, 100.0f), "the sign records its turn");
+    expect(game.icon_numbers.size() == numbers_before + 1 && near_to(game.icon_numbers.back().size, kSignSize),
+           "the sign is kSignSize big");
+    expect(ours(s), "the sign counts as ours");
+    take(s);
+    expect(s.slot == -1, "take() frees the sign");
 
     // A foreign icon in the slot is not ours and is left alone.
     Arrow b;
@@ -1372,42 +1463,56 @@ void test_menu_and_overlay()
         shortest_button->on_press(shortest_button->user, shortest_button->id);
         expect(preset() == 2 && get_toggle(0) == 1 && get_toggle(1) == 1 && get_toggle(2) == 1,
                "the Shortest preset button sets the three switches");
-        char value[48] = {};
-        value_text(0, value, sizeof value);
-        expect(std::string(value) == "< Shortest >", "the preset row names the Shortest preset");
+        expect(value_of(row_at(0, 0)) == 2 && std::string(kPresets[2].name) == "Shortest",
+               "the preset row is on Shortest");
     }
+
+    // Menu rows and tabs.
+    expect(kTabCount == 4 && std::string(kTabs[0]) == "Routes" && std::string(kTabs[3]) == "Minimap", "four tabs");
+    expect(rows_in(0) == 5 && rows_in(1) == 7 && rows_in(2) == 2 && rows_in(3) == 2, "rows per tab");
+    expect(std::string(row_at(0, 0).label) == "Preset" && std::string(row_at(1, 0).label) == "Route arrows" &&
+               std::string(row_at(2, 0).label) == "Floating arrows" && std::string(row_at(3, 1).label) == "Zoom while driving",
+           "tab row labels");
 
     // Menu navigation and value changes.
     g_menu_open = true;
+    g_menu_tab = 0;
     g_menu_row = 0;
     expect(on_key(0, PENGVIN_VK_RIGHT, true, 0, 0), "Right is consumed by the open menu");
     expect(preset() == 3, "Right on the Preset row moves to the next preset (Legal)");
     expect(!on_key(0, PENGVIN_VK_RIGHT, false, 0, 0), "key releases are not consumed");
-    for (int i = 0; i < 3; ++i) {
-        char value[48] = {};
-        value_text(i + 1, value, sizeof value);
-        // Legal = wrong-way off, better side on, shortest off.
-        expect((std::string(value) == "OFF") == (i == 0 || i == 2), "Legal toggle values");
-    }
-    expect(on_key(0, PENGVIN_VK_UP, true, 0, 0) && g_menu_row == kRows - 1, "Up wraps to the last row");
-    expect(on_key(0, PENGVIN_VK_DOWN, true, 0, 0) && g_menu_row == 0, "Down wraps to the first row");
-    g_menu_row = 5;
+    expect(value_of(row_at(0, 1)) == 0 && value_of(row_at(0, 2)) == 1 && value_of(row_at(0, 3)) == 0,
+           "Legal sets wrong-way off, better side on, shortest off");
+    expect(on_key(0, PENGVIN_VK_UP, true, 0, 0) && g_menu_row == rows_in(0) - 1, "Up wraps to the last row of the tab");
+    expect(on_key(0, PENGVIN_VK_DOWN, true, 0, 0) && g_menu_row == 0, "Down wraps to the first row of the tab");
+    expect(on_key(0, 'E', true, 0, 0) && g_menu_tab == 1 && g_menu_row == 0, "E moves to the next tab");
+    expect(on_key(0, 'Q', true, 0, 0) && g_menu_tab == 0, "Q moves back a tab");
+    g_menu_tab = 3;
+    g_menu_row = 0;
     cfg_set_int(cfg.minimap_zoom, 300);
     on_key(0, PENGVIN_VK_RIGHT, true, 0, 0);
     expect(cfg_int(cfg.minimap_zoom, 0) == 300, "zoom is clamped at 300");
     on_key(0, PENGVIN_VK_LEFT, true, 0, 0);
     expect(cfg_int(cfg.minimap_zoom, 0) == 290, "zoom steps by 10");
-    g_menu_row = 8;
+    g_menu_tab = 1;
+    g_menu_row = 1;
+    cfg_set_choice(cfg.arrows_colour, 7);
     on_key(0, PENGVIN_VK_RIGHT, true, 0, 0);
-    expect(arrow_colour() == 8, "arrow colour cycles to Green");
-    g_menu_row = 9;
+    expect(value_of(row_at(1, 1)) == 8, "arrow colour cycles to Green");
+    g_menu_tab = 1;
+    g_menu_row = 2;
     cfg_set_int(cfg.arrows_spacing, 10);
     on_key(0, PENGVIN_VK_RIGHT, true, 0, 0);
     expect(cfg_int(cfg.arrows_spacing, 0) == 10, "arrow spacing is clamped at 10");
+    g_menu_tab = 0;
     g_menu_row = 4;
     cfg_set_choice(cfg.avoid_highways, 2);
     on_key(0, PENGVIN_VK_RIGHT, true, 0, 0);
     expect(avoid_highways() == 0, "avoid highways cycles Always -> Off");
+    // Idle options: spacing is greyed out and its help says so while arrows are off.
+    g_menu_tab = 1;
+    g_menu_row = 2;
+    cfg_set_bool(cfg.arrows, false);
 
     // Overlay draws the panel.
     g_rects.clear();
@@ -1419,21 +1524,234 @@ void test_menu_and_overlay()
     surface.rect = &fake_rect;
     surface.text = &fake_text;
     surface.measure = &fake_measure;
+    g_menu_tab = 0;
     g_menu_row = 1;
     overlay_paint(0, &surface);
     expect(g_rects.size() >= 3, "the overlay draws its background and edge");
-    bool saw_title = false, saw_version = false, saw_label = false, saw_value = false, saw_footer = false;
+    bool saw_title = false, saw_version = false, saw_label = false, saw_tabs = true, saw_help = false, saw_footer = false;
     for (const DrawnText& t : g_texts) {
         saw_title = saw_title || t.text == "x3GPS";
         saw_version = saw_version || t.text == X3GPS_VERSION;
-        saw_label = saw_label || t.text == "Allow wrong-way roads";
-        saw_value = saw_value || t.text == "ON" || t.text == "OFF";
+        saw_label = saw_label || t.text == "Wrong-way roads";
+        saw_help = saw_help || t.text.find("Routes may go against one-way streets") != std::string::npos;
         saw_footer = saw_footer || t.text.find("Up/Down move") != std::string::npos;
     }
-    expect(saw_title && saw_version && saw_label && saw_value && saw_footer, "the overlay shows title, version, rows and footer");
+    for (const char* tab_name : kTabs)
+        saw_tabs = saw_tabs && std::any_of(g_texts.begin(), g_texts.end(), [&](const DrawnText& t) { return t.text == tab_name; });
+    expect(saw_title && saw_version && saw_label && saw_tabs && saw_help && saw_footer,
+           "the overlay shows title, version, tabs, rows, help and footer");
+    bool saw_tab_hint = false;
+    for (const DrawnText& t : g_texts)
+        saw_tab_hint = saw_tab_hint || t.text.find("Q E tabs") != std::string::npos;
+    expect(saw_tab_hint, "the footer shows the tab keys");
+    // Greyed out option's help line.
+    g_texts.clear();
+    g_menu_tab = 1;
+    g_menu_row = 2;
+    overlay_paint(0, &surface);
+    bool saw_idle_help = false;
+    for (const DrawnText& t : g_texts)
+        saw_idle_help = saw_idle_help || t.text.find("Does nothing while Route arrows is off.") != std::string::npos;
+    expect(saw_idle_help, "an option greyed out by its switch says why in the help line");
+    // Custom preset help line.
+    cfg_set_bool(cfg.arrows, true);
+    apply_preset(0);
+    cfg_set_bool(cfg.ignore_one_way, true); // no preset is this mix
+    g_texts.clear();
+    g_menu_tab = 0;
+    g_menu_row = 0;
+    overlay_paint(0, &surface);
+    bool saw_mix = false;
+    for (const DrawnText& t : g_texts)
+        saw_mix = saw_mix || t.text.find("Now a mix of your own.") != std::string::npos;
+    expect(saw_mix, "a preset row that matches none says the switches are a mix");
+
     expect(on_key(0, PENGVIN_VK_ESCAPE, true, 0, 0), "Escape is consumed with the menu open");
     expect(!g_menu_open.load(), "Escape closes the menu");
     expect(!on_key(0, PENGVIN_VK_DOWN, true, 0, 0), "keys go to the game when the menu is closed");
+}
+
+void test_who_drives_and_rides()
+{
+    reset_route_state();
+    apply_preset(1);
+    game.ped = true;
+    game.in_vehicle = false;
+    g_who_read = 0;
+    who_drives();
+    expect(g_wheel == Wheel::Other, "on foot: not driving");
+    g_who_read = 0;
+    game.in_vehicle = true;
+    game.driver = false;
+    who_drives();
+    expect(g_wheel == Wheel::Other && g_vehicle[0].load() == 0, "a passenger: not driving");
+    g_who_read = 0;
+    game.driver = true;
+    who_drives();
+    expect(g_wheel == Wheel::Player && g_vehicle[0].load() == game.vehicle_handle,
+           "at the wheel: driving, with the vehicle handle");
+    g_who_read = 0;
+    game.in_vehicle = false;
+    who_drives();
+    expect(g_wheel == Wheel::Other && g_vehicle[0].load() == 0, "out of the car: not driving again");
+
+    // While the player is a passenger or on foot, the game's own rules are left alone.
+    reset_route_state();
+    apply_preset(1);
+    cfg_set_choice(cfg.avoid_highways, 0);
+    g_wheel = Wheel::Other;
+    const uintptr_t req = 0x500000000ULL;
+    const uintptr_t dest = 0x500001000ULL;
+    add_region(req, 0x100);
+    add_region(dest, 0x100);
+    std::array<uint8_t, kRequestBytes> request{};
+    std::memcpy(request.data() + kDestination, &dest, 8);
+    request[kSlot] = kWaypointSlot;
+    request[kShow] = request[kShow + 1] = 1;
+    uint32_t rules = kOneWay;
+    std::memcpy(request.data() + kRules, &rules, 4);
+    uint32_t kinds = 0xFFFFFFFFu;
+    std::memcpy(request.data() + kKinds, &kinds, 4);
+    fake_write(req, request.data(), request.size());
+    uint8_t destination[kDestinationBytes] = {};
+    fake_write(dest, destination, sizeof destination);
+    pengvin_regs_t regs{};
+    regs.rcx = 0x999;
+    regs.rdx = req;
+    staged_before(kStartRouteRva)(0, &regs);
+    std::array<uint8_t, kRequestBytes> after{};
+    fake_read(req, after.data(), after.size());
+    expect(after == request, "not driving: a request is passed through unchanged (taxi and RydeMe routes)");
+
+    // Not driving leaves the route to the game; driving again takes it over.
+    reset_route_state();
+    apply_preset(1);
+    cfg_set_choice(cfg.avoid_highways, 0);
+    const Point pin{100.0f, 200.0f, 10.0f};
+    seed_waypoint(0x1234, pin);
+    game.ped = true;
+    g_wheel = Wheel::Other;
+    clear_logs();
+    on_tick();
+    expect(g_aside, "not driving: the route is left to the game");
+    expect(logs_contain("the player is not driving: the route is left to the game"), "standing aside is logged");
+    expect(g_phase == Phase::Idle, "planning stops while the player is not driving");
+    on_tick();
+    expect(g_aside, "still not driving: nothing more happens until the wheel");
+    g_wheel = Wheel::Player;
+    clear_logs();
+    on_tick();
+    expect(!g_aside && logs_contain("the player is driving"), "driving again is noticed and logged");
+    expect(g_phase == Phase::Baseline || g_phase == Phase::Trial, "driving again plans the route again");
+}
+
+void test_turns_and_signals()
+{
+    reset_route_state();
+    // 100 m east, then 100 m north, then back west 10 m above the first leg.
+    const Point line[] = {{0, 0, 0}, {100, 0, 0}, {100, 100, 0}, {0, 100, 10}, {0, 0, 10}, {100, 0, 10}};
+    g_line_n = static_cast<int>(std::size(line));
+    for (int i = 0; i < g_line_n; ++i) {
+        g_line[i] = line[i];
+        g_line_at[i] = i ? g_line_at[i - 1] + std::hypot(line[i].x - g_line[i - 1].x, line[i].y - g_line[i - 1].y,
+                                                        line[i].z - g_line[i - 1].z)
+                         : 0.0f;
+    }
+
+    // The turns, from directions like the game's: {point, points, kind, side}.
+    const GpsTurn turns[] = {{0, 2, 0, 0},       {1, 2, 2, kGpsLeft}, {2, 2, 3, kGpsRight}, {3, 2, 9, kGpsLeft},
+                             {4, 1, 2, 0},       {5, 1, 7, kGpsLeft}, {99, 2, 2, kGpsLeft}};
+    find_turns(turns, static_cast<std::uint32_t>(std::size(turns)));
+    expect(g_turn_n == 2, "only the directions that turn count");
+    expect(near_to(g_turns[0].s, 100.0f) && g_turns[0].side == 1 && !g_turns[0].keep, "a left turn 100 m along");
+    expect(near_to(g_turns[1].s, 200.0f) && g_turns[1].side == -1 && g_turns[1].keep, "a keep right 200 m along");
+
+    // The sign over the left turn, come to eastwards: pointing north, facing back west.
+    alignas(16) IconDesc d{};
+    expect(pose_sign(g_turns[0], d) && near_to(d.x[0], 0.0f) && near_to(d.x[1], 1.0f) && near_to(d.y[0], -1.0f),
+           "the sign points left and faces the driver");
+    expect(pose_sign(g_turns[1], d) && d.x[0] > 0.7f && d.x[2] > 0.7f && near_to(d.y[1], -1.0f),
+           "a keep right points up and right");
+
+    // The signal, at 10 m/s: 40 m before the turn.
+    Signal signal_now;
+    choose_signal(signal_now, {50, 0, 0}, 50.0f, 0.0f, 10.0f);
+    expect(signal_now.side == 0, "50 m before the turn: not yet");
+    choose_signal(signal_now, {65, 0, 0}, 65.0f, 0.0f, 10.0f);
+    expect(signal_now.side == 1, "35 m before the turn: left");
+    choose_signal(signal_now, {65, 0, 0}, 65.0f, 0.0f, 0.0f);
+    expect(signal_now.side == 1, "stopped at the lights: still left");
+    choose_signal(signal_now, {100, 10, 0}, 110.0f, 0.0f, 10.0f);
+    expect(signal_now.side == 1, "in the turn: still left");
+    choose_signal(signal_now, {100, 20, 0}, 120.0f, 0.0f, 10.0f);
+    expect(signal_now.side == 0, "through the turn: off");
+    choose_signal(signal_now, {100, 30, 0}, 130.0f, 0.0f, 30.0f);
+    expect(signal_now.side == -1, "faster, the next one is signalled from further away");
+    choose_signal(signal_now, {150, 30, 0}, 130.0f, 50.0f, 30.0f);
+    expect(signal_now.side == 0, "off the route: off");
+    const GpsTurn u_turn[] = {{1, 1, 6, kGpsLeft}, {1, 2, 6, kGpsLeft}};
+    find_turns(u_turn, 2);
+    expect(g_turn_n == 1, "a U-turn given as two directions is one turn");
+    find_turns(nullptr, 3);
+    expect(g_turn_n == 0, "no directions: no turns");
+
+    // The waypoint's route first, a mission's once the waypoint's has been gone for two seconds.
+    g_follow = kWaypointSlot;
+    g_own_held = g_mission_held = 0;
+    g_set.mission = true;
+    expect(followed(false, true, 1000) == kMissionSlot, "no waypoint: the mission's route");
+    g_follow = kMissionSlot;
+    expect(followed(false, false, 1100) == kMissionSlot, "a mission's route planned anew is still followed");
+    expect(followed(true, true, 1200) == kWaypointSlot, "a waypoint takes over at once");
+    g_follow = kWaypointSlot;
+    expect(followed(false, true, 1300) == kWaypointSlot, "a waypoint's route planned anew is still followed");
+    expect(followed(false, true, 3300) == kMissionSlot, "the waypoint gone: back to the mission's route");
+    g_set.mission = false;
+    g_follow = kMissionSlot;
+    expect(followed(false, true, 9000) == kWaypointSlot, "switched off: the waypoint's route only");
+
+    // The indicator: on, kept on (asked again twice a second), changed, off, and a fault ends it.
+    reset_route_state();
+    g_vehicle[0] = game.vehicle_handle;
+    g_signalled_at = 0;
+    signal(1, 1000);
+    expect(game.indicators.size() == 1 && game.indicators[0].first == 1 && game.indicators[0].second,
+           "signal left: the left indicator turns on");
+    expect(g_signalled == 1 && g_signalled_on[0] == game.vehicle_handle, "the indicator's side and vehicle are remembered");
+    signal(1, 1200);
+    expect(game.indicators.size() == 1, "signal left again inside half a second: not reasked");
+    signal(1, 1700);
+    expect(game.indicators.size() == 2 && game.indicators[1].first == 1 && game.indicators[1].second,
+           "signal left at the next half second: asked again in case the game took it back");
+    signal(-1, 2000);
+    expect(game.indicators.size() == 4 && game.indicators[2].first == 1 && !game.indicators[2].second &&
+               game.indicators[3].first == 0 && game.indicators[3].second,
+           "changing to right turns the left off and the right on");
+    expect(g_signalled == -1, "the signal side is right now");
+    signal(0, 2100);
+    expect(game.indicators.size() == 5 && game.indicators[4].first == 0 && !game.indicators[4].second,
+           "signal off turns the right indicator off");
+    expect(g_signalled == 0, "no signal is remembered");
+    game.fail_native = true;
+    game.fail_rva = n_indicator;
+    clear_logs();
+    signal(1, 3000);
+    expect(g_signals_dead && logs_contain("signals: the indicators' native faulted"), "a fault in the indicator ends signals");
+    game.fail_native = false;
+
+    // Settings: the new switches and mission colour.
+    reset_route_state();
+    arrow_settings(1000);
+    expect(g_set.on && g_set.signs && g_set.signals && g_set.mission && g_set.mission_colour == 9,
+           "arrows, signs, signals and mission route default on, mission colour Race pink");
+    g_set_read = 0;
+    cfg_set_bool(cfg.arrows_mission, false);
+    cfg_set_choice(cfg.arrows_mission_colour, 4);
+    cfg_set_bool(cfg.turn_signs, false);
+    cfg_set_bool(cfg.turn_signals, false);
+    arrow_settings(2000);
+    expect(!g_set.mission && g_set.mission_colour == 4 && !g_set.signs && !g_set.signals,
+           "mission arrows, mission colour and the turn switches are read from the settings");
 }
 
 void test_tick_and_settings()
@@ -1489,6 +1807,8 @@ int main()
     test_arrows_line_and_icons();
     test_arrow_colours();
     test_menu_and_overlay();
+    test_who_drives_and_rides();
+    test_turns_and_signals();
     test_tick_and_settings();
     std::printf(g_failed ? "%d check(s) failed\n" : "x3gps: all checks passed\n", g_failed);
     return g_failed ? 1 : 0;

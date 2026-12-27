@@ -20,7 +20,10 @@ No game file is modified: the changes are applied in memory.
 - **Allow wrong-way roads**, **route to the better side of the pin**, **shortest
   distance** and **avoid highways** (never / bikes and scooters / always).
 - **Presets**: Default, Smart (a fresh install), Shortest, Legal.
-- **Route arrows on the road**: on/off, colour, spacing, distance and pulse.
+- **Route arrows on the road**: on/off, colour, spacing, distance and pulse; also along
+  a mission's route when you have no waypoint.
+- **Floating arrows over the turns ahead** and **automatic turn signals** before each
+  turn of the route.
 - **Minimap zoom** on foot and while driving, 30% to 300% of the game's own.
 
 Change a setting and the route to the current pin is planned again within half a
@@ -31,6 +34,7 @@ second, on the pause map too.
 | Key | Does |
 | --- | --- |
 | Home | Opens and closes the menu (rebindable) |
+| Q, E | Switch tabs (Routes, Arrows, Turns, Minimap) |
 | Up, Down | Move between rows |
 | Left, Right, Enter | Change the row |
 | Backspace, Escape | Close |
@@ -42,13 +46,13 @@ A recording of the game alone does not show the menu panel.
 - Needs **PengVIn 0.3.1 or newer** (mod ABI 1.6) and game build **1.0.2.1**
   (Xbox). On another build x3GPS logs that it does nothing.
 - The game plans no route while you are on foot; x3GPS changes routes once you
-  are in a vehicle.
-- Made for your own waypoint; routes set by missions have not been tried.
+  are in a vehicle, and leaves the route to the game while you are a passenger (taxi,
+  RydeMe).
 - Another GPS/route mod may conflict; the log names refused hooks.
 - Log: `<mods>/.pengvin/logs/x3gps.log`.
 
 Credits: original x3GPS by Alexr03 (MIT); Linux/PengVIn port by Gegude
 (GPL-3.0-or-later, see LICENSE in the repository). Source and issues:
 https://github.com/GegudeBR/x3gps-pengvin. The route-arrows knowledge is from
-Route Arrows by SpysyWeeb (MIT). Free fan-made mod, not affiliated with
-Rockstar Games or Take-Two.
+Route Arrows by SpysyWeeb (MIT); turn directions from GPS HUD by garuspl. Free
+fan-made mod, not affiliated with Rockstar Games or Take-Two.

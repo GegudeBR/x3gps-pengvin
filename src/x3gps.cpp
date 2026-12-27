@@ -25,7 +25,7 @@
 #include <string>
 
 #ifndef X3GPS_VERSION
-#define X3GPS_VERSION "0.3.2"
+#define X3GPS_VERSION "0.4.0"
 #endif
 
 namespace {
@@ -67,7 +67,10 @@ constexpr uint32_t kNativeLockRva = 0xAAD44E0;
 constexpr uint32_t kLockEnterRva = 0x4B40;
 constexpr uint32_t kLockLeaveRva = 0x4D9DAB0;
 
-constexpr int kWaypointSlot = 0, kTrialSlot = 2;
+// Slot 1 is the scripts' (missions), slot 2 RydeMe's: its fare and its driver's route.
+// Trials in slot 2 left a ride stuck on "Confirm Destination" (found by GTAVIMap,
+// github.com/sizzlins/gtavimap-native, #40). Trials now use slot 3.
+constexpr int kWaypointSlot = 0, kTrialSlot = 3;
 constexpr uint32_t kHelperStyle = 0x1857A152; // "blip_style_objective", a style the game ships
 constexpr float kRings[] = {14.0f, 28.0f};     // metres from the pin
 constexpr int kDirections = 8;
@@ -117,7 +120,9 @@ constexpr uint32_t n_has = 0x03C0D490,          // PATH::_HAS_ROUTE_IN_GPS_SLOT
     n_is_bike = 0x04A89780,                    // VEHICLE::IS_THIS_MODEL_A_BIKE
     n_top_speed = 0x04A866B0,                  // VEHICLE::GET_VEHICLE_ESTIMATED_MAX_SPEED
     n_player_ped = 0x04504480,                 // PLAYER::PLAYER_PED_ID
-    n_in_vehicle = 0x04BF5E90;                // PED::IS_PED_IN_ANY_VEHICLE
+    n_vehicle_in = 0x04BF5050,                 // PED::GET_VEHICLE_PED_IS_USING (GET_VEHICLE_PED_IS_IN)
+    n_seat = 0x04A85110,                       // VEHICLE::GET_PED_IN_VEHICLE_SEAT
+    n_in_vehicle = 0x04BF5E90;                 // PED::IS_PED_IN_ANY_VEHICLE
 
 // --- host, logging and small helpers ---
 
@@ -170,6 +175,8 @@ struct ConfigIds {
     pengvin_config_id_t avoid_highways = 0;
     pengvin_config_id_t minimap_zoom = 0, minimap_zoom_driving = 0;
     pengvin_config_id_t arrows = 0, arrows_colour = 0, arrows_spacing = 0, arrows_distance = 0, arrows_pulse = 0;
+    pengvin_config_id_t arrows_mission = 0, arrows_mission_colour = 0;
+    pengvin_config_id_t turn_signs = 0, turn_signals = 0;
 } cfg;
 
 pengvin_config_id_t g_open_action = 0;
@@ -204,6 +211,13 @@ void cfg_set_choice(pengvin_config_id_t id, int index)
 
 std::atomic<bool> g_with_highways{false};
 std::atomic<bool> g_small_bike{false};
+// Who drives, as the tick last saw: a taxi or a RydeMe car goes by slot 0's route as well,
+// so x3GPS changes it only while the player is at the wheel. Unknown (no tick yet, or a tick
+// that cannot tell) counts as driving, as before.
+enum class Wheel { Unknown, Other, Player }; // Other: on foot, or a passenger
+std::atomic<Wheel> g_wheel{Wheel::Unknown};
+std::atomic<uint64_t> g_vehicle[2]{}; // the vehicle the player drives, on the tick only: 0 when not at the wheel
+uint64_t g_who_read = 0;
 
 // avoid_highways: 0 never, 1 on a bicycle or a scooter, 2 in every vehicle.
 int avoid_highways()
@@ -391,6 +405,8 @@ uint32_t g_game_rules = 0, g_game_kinds = 0;
 
 void apply_rules(uint8_t* request)
 {
+    if (g_wheel == Wheel::Other)
+        return; // the game's own rules: a driver of the game's may go by this route
     const uint32_t now = settings();
     uint32_t rules = 0;
     std::memcpy(&rules, request + kRules, 4);
@@ -557,6 +573,38 @@ void finish()
          std::hypot(g_best.x - g_pin.x, g_best.y - g_pin.y), (now_ms() - g_trials_began) / 1000.0);
 }
 
+bool g_aside = false;     // the waypoint's route has been left to the game: the player is not driving
+bool g_take_over = false; // the player drives again: plan the route again
+
+bool waypoint_active()
+{
+    Call active;
+    return active.run(n_waypoint_active) && (active.returns[0] & 0xFF);
+}
+
+// The tick while the player is not driving. The first one ends the better-side search, takes the
+// helper blip away and gives the pin the route the game would have planned; the later ones only
+// keep the newest request, for when the player drives again.
+void stand_aside(bool fresh)
+{
+    if (fresh)
+        g_have_job = true;
+    if (g_aside)
+        return;
+    g_aside = true;
+    g_take_over = false;
+    const bool planned = settings() != 0 || g_helper; // else the route is the game's own already
+    if (g_phase == Phase::Trial)
+        stop_route(kTrialSlot);
+    drop_helper();
+    g_phase = Phase::Idle;
+    if (g_have_job && !waypoint_active())
+        g_have_job = false;
+    if (g_have_job && planned)
+        ask(g_job, kWaypointSlot, g_job.waypoint);
+    logf("the player is not driving: the route is left to the game");
+}
+
 void on_tick()
 {
     const bool paused_plan = g_paused_plan != ~0u; // that plan was the route alone: do it over, with the better side
@@ -569,6 +617,15 @@ void on_tick()
             g_job = g_seen;
             g_seen.fresh = false;
         }
+    }
+    if (g_wheel == Wheel::Other) {
+        stand_aside(fresh);
+        return;
+    }
+    if (g_aside) {
+        g_aside = false;
+        g_take_over = settings() != 0; // kept over a fresh request, which was let through unchanged
+        logf("the player is driving");
     }
     if (fresh) { // a new pin: whatever was going on is for the old one
         if (g_phase == Phase::Trial)
@@ -592,12 +649,12 @@ void on_tick()
                  now & 4 ? "shortest" : "quickest", now & 8 ? "avoided" : "allowed");
         g_settings = now;
     }
-    changed = changed || paused_plan;
+    changed = changed || paused_plan || g_take_over;
+    g_take_over = false;
     if (g_phase == Phase::Idle && !g_helper && !(changed && g_have_job))
         return;
 
-    Call active;
-    if (!active.run(n_waypoint_active) || !(active.returns[0] & 0xFF)) { // the pin is gone
+    if (!waypoint_active()) { // the pin is gone
         if (g_phase == Phase::Trial)
             stop_route(kTrialSlot);
         drop_helper();
@@ -695,7 +752,7 @@ void paused_tick()
 {
     static uint64_t read = 0;
     const uint64_t at = now_ms();
-    if (at - read < 500)
+    if (at - read < 500 || g_wheel == Wheel::Other) // not driving: no setting changes the route
         return;
     read = at;
     const uint32_t now = settings();
@@ -716,6 +773,48 @@ void paused_tick()
     g_paused_plan = now;
     ask(pin, kWaypointSlot, pin.waypoint);
     logf("settings changed with no script tick (the game paused, or no tick yet): planning again");
+}
+
+// Ten times a second: whether the player is at the wheel. A fault here ends the test, not the
+// routing: x3GPS then treats every route as the player's, as it did before it had the test.
+void who_drives()
+{
+    static bool broken = false;
+    const uint64_t at = now_ms();
+    if (broken || at - g_who_read < 100)
+        return;
+    g_who_read = at;
+    auto call = [](uint32_t native, Call& c) {
+        Frame frame{c.args, c.returns, c.count, 0};
+        if (native_call(base() + native, &frame))
+            return true;
+        broken = true;
+        g_wheel = Wheel::Unknown;
+        logf("the native at %x faulted: x3GPS cannot tell who drives, taxi rides included", native);
+        return false;
+    };
+    Call me, in, seat;
+    if (!call(n_player_ped, me) || !(me.returns[0] | me.returns[1]))
+        return; // no player now: as it was
+    in.push_u64(me.returns[0]); // an entity handle is two cells
+    in.push_u64(me.returns[1]);
+    in.push_u64(0); // the vehicle the player is in now, not the last one
+    if (!call(n_vehicle_in, in))
+        return;
+    g_vehicle[0] = g_vehicle[1] = 0;
+    if (!(in.returns[0] | in.returns[1])) {
+        g_wheel = Wheel::Other;
+        return;
+    }
+    seat.push_u64(in.returns[0]);
+    seat.push_u64(in.returns[1]);
+    seat.push_i32(-1); // the driver's
+    if (!call(n_seat, seat))
+        return;
+    const bool player = seat.returns[0] == me.returns[0] && seat.returns[1] == me.returns[1];
+    g_wheel = player ? Wheel::Player : Wheel::Other;
+    if (player)
+        g_vehicle[0] = in.returns[0], g_vehicle[1] = in.returns[1];
 }
 
 // Twice a second: whether the player's vehicle is a bicycle or a scooter.
@@ -827,9 +926,27 @@ void minimap()
 // How the game's icons work is from Route Arrows by SpysyWeeb (MIT); the code
 // is x3GPS's own. This is a direct port of src/arrows.inc.
 
+// The GPS manager's route slots, one after another: slot 0 is the waypoint's, slot 1 a
+// mission's, slot 2 RydeMe's, slot 3 x3GPS's trials. A slot's point count, its points and
+// how its route is planned: through a list of points is a race's course.
 constexpr uint32_t kGpsPtrRva = 0x7BC7E88, kGpsManagerRva = 0x7457D40;
 constexpr std::size_t kGpsSlots = 0x30, kGpsCount = 0x10, kGpsPoints = 0xA0;
+constexpr std::size_t kGpsSlotSize = 0x2FB90, kGpsKind = 0x2F990;
+constexpr uint8_t kGpsThroughPoints = 3;
 constexpr int32_t kGpsMost = 2559;
+constexpr int kMissionSlot = 1;
+
+// The game's own directions for a slot's route: count and pointer, 16 bytes each
+// ({point, points, kind, side}; from GPS HUD by garuspl). Kind 0 straight, 3 keep,
+// 7 arrive, 2/4/5 turns, 6 U-turn; side 1 right, 2 left.
+constexpr std::size_t kGpsTurnCount = 0x84, kGpsTurnList = 0x88;
+struct GpsTurn {
+    uint32_t point, points, kind, side;
+};
+static_assert(sizeof(GpsTurn) == 16);
+constexpr uint32_t kGpsStraight = 0, kGpsKeep = 3, kGpsArrive = 7;
+constexpr uint32_t kGpsRight = 1, kGpsLeft = 2;
+constexpr uint32_t kGpsTurnsMost = 64;
 
 constexpr uint32_t kIconSlotsRva = 0x914B7E0, kIconFreeRva = 0x914B3D0, kIconsInUseRva = 0x914B5D8;
 constexpr int kIconSlots = 128, kIconSpare = 32;
@@ -881,7 +998,9 @@ constexpr int kArrowColourCount = static_cast<int>(std::size(kArrowColours));
 constexpr uint8_t kNamePlaces[kNameSpots] = {1, 0, 1, 0, 0, 2, 1, 0, 0, 0, 1, 0};
 
 constexpr uint32_t n_coords = 0x03C09D00, // ENTITY::GET_ENTITY_COORDS
-    n_ground = 0x03E85910;                // MISC::GET_GROUND_Z_AND_NORMAL_FOR_3D_COORD
+    n_ground = 0x03E85910,                // MISC::GET_GROUND_Z_AND_NORMAL_FOR_3D_COORD
+    n_speed = 0x03C0A900,                 // ENTITY::GET_ENTITY_SPEED
+    n_indicator = 0x04A938A0;             // VEHICLE::SET_VEHICLE_INDICATOR_LIGHTS (vehicle, left, on)
 
 constexpr int kArrowMost = 67;
 constexpr int kLineMost = 384;
@@ -897,10 +1016,24 @@ constexpr float kProbeAbove = 2.0f, kGroundWithin = 3.0f;
 constexpr float kNoGroundLift = 0.2f;
 constexpr int kFull = 8;
 constexpr uint64_t kStoppedMs = 10000;
+// The game empties a slot for a moment when it plans that route anew: the arrows wait this
+// long before leaving the waypoint's route for a mission's, and before a mission's counts as gone.
+constexpr uint64_t kOwnHeldMs = 2000, kMissionHeldMs = 750;
+constexpr float kMissionNear = 50.0f; // a mission's route further than this from the car is not one to follow yet
+
+constexpr int kSignMost = 3;         // chevrons over turns at one time
+constexpr float kSignReach = 150.0f; // metres ahead of the car
+constexpr float kSignSize = 5.0f;    // about 3.5 m wide
+constexpr float kSignHeight = 5.0f;  // above the road
+constexpr float kApproach = 15.0f;   // the way into a turn is taken over this much of the line before it
+constexpr float kSameTurn = 20.0f;   // two directions the same way this close are one turn (a U-turn is given as two)
+constexpr float kSignalSeconds = 4.0f, kSignalLeast = 30.0f, kSignalMost = 150.0f; // when to signal, in seconds and metres before a turn
+constexpr float kTurnDone = 15.0f;   // the signal stays on until the car is this far from where the turn began
+constexpr float kOffRoute = 25.0f;   // no signals this far from the route
 
 struct ArrowSet {
-    bool on = true, pulse = true;
-    int colour = 7, spacing = 5, reach = 200;
+    bool on = true, pulse = true, mission = true, signs = true, signals = true;
+    int colour = 7, mission_colour = 9, spacing = 5, reach = 200;
 };
 struct Arrow {
     int slot = -1;
@@ -911,6 +1044,17 @@ struct Arrow {
     float ahead = 0.0f;
     bool grounded = false;
     uint8_t phase = 0, shown = 0;
+    int side = 0; // a sign's: which way its turn goes
+};
+struct Turn {
+    Point at;          // where it begins
+    float s = 0.0f;    // that, in metres along the line
+    int side = 0;      // 1 left, -1 right
+    bool keep = false; // keep to that side (a fork, an exit), not a turn
+};
+struct Signal {
+    int side = 0; // what to signal: 1 left, -1 right, 0 nothing
+    Point at;     // the turn it is for
 };
 struct Want {
     Point anchor, pos;
@@ -918,7 +1062,14 @@ struct Want {
 };
 
 ArrowSet g_set;
-Arrow g_arrows[kArrowMost];
+Arrow g_arrows[kArrowMost], g_signs[kSignMost];
+Turn g_turns[kGpsTurnsMost]; // the turns on the part of the route read, nearest first
+int g_turn_n = 0;
+Signal g_signal;
+int g_signalled = 0;                // the side whose indicator is on now
+uint64_t g_signalled_on[2] = {};    // and the vehicle it is on
+uint64_t g_signalled_at = 0;
+bool g_signals_dead = false;
 Want g_wants[kArrowMost];
 int g_want_n = 0, g_want_next = 0;
 Point g_line[kLineMost];
@@ -934,6 +1085,8 @@ int g_strength = 0, g_target = 0, g_serial = 0, g_reground = 0, g_arrows_out = 0
 uint64_t g_set_read = 0, g_looked = 0, g_state_read = 0, g_layout_at = 0, g_still_since = 0, g_pulse_step = 0,
          g_reground_at = 0;
 Point g_layout_car, g_still_at;
+int g_follow = kWaypointSlot; // the slot whose route the arrows lie along
+uint64_t g_own_held = 0, g_mission_held = 0; // when each was last seen to hold a route
 
 float flat(Point a, Point b) { return std::hypot(a.x - b.x, a.y - b.y); }
 
@@ -963,14 +1116,63 @@ uintptr_t icon_slot(int slot) { return base() + kIconSlotsRva + static_cast<uint
 
 // --- the route's line ---
 
-bool read_line(float reach)
+// Where route slot `slot` is.
+bool route_slot(int slot, uintptr_t& out)
 {
-    g_line_n = 0;
     uintptr_t manager = 0;
     if (!rd(base() + kGpsPtrRva, manager) || manager != base() + kGpsManagerRva)
         return false;
+    uintptr_t first = 0;
+    if (!rd(manager + kGpsSlots, first) || !first)
+        return false;
+    out = first + static_cast<uintptr_t>(slot) * kGpsSlotSize;
+    return true;
+}
+
+// The turns of the route just read into g_line, from the game's own directions.
+void find_turns(const GpsTurn* list, uint32_t count)
+{
+    g_turn_n = 0;
+    if (!list || count > kGpsTurnsMost)
+        return;
+    for (uint32_t i = 0; i < count; ++i) {
+        const GpsTurn t = list[i];
+        if (t.point >= static_cast<uint32_t>(g_line_n) || t.kind == kGpsStraight || t.kind >= kGpsArrive
+            || (t.side != kGpsLeft && t.side != kGpsRight))
+            continue;
+        const Turn turn{g_line[t.point], g_line_at[t.point], t.side == kGpsLeft ? 1 : -1, t.kind == kGpsKeep};
+        if (g_turn_n && g_turns[g_turn_n - 1].side == turn.side && turn.s - g_turns[g_turn_n - 1].s < kSameTurn)
+            continue;
+        g_turns[g_turn_n++] = turn;
+    }
+}
+
+bool same_turn(const Turn& t, int side, Point at) { return t.side == side && flat(t.at, at) < 10.0f; }
+
+// What to signal, the car being `here` metres along the line and `off` from it. Kept through
+// the turn, and kept when the car slows down before it.
+void choose_signal(Signal& now, Point car, float here, float off, float speed)
+{
+    const Turn* next = nullptr;
+    for (int i = 0; i < g_turn_n && !next; ++i)
+        if (g_turns[i].s >= here)
+            next = &g_turns[i];
+    const bool coming = next && now.side && same_turn(*next, now.side, now.at);
+    if (off > kOffRoute) {
+        now.side = 0;
+    } else if (!coming && !(now.side && flat(car, now.at) < kTurnDone)) {
+        const float reach = std::clamp(speed * kSignalSeconds, kSignalLeast, kSignalMost);
+        now.side = 0;
+        if (next && next->s - here <= reach)
+            now = {next->side, next->at};
+    }
+}
+
+bool read_line(float reach)
+{
+    g_line_n = g_turn_n = 0;
     uintptr_t slot = 0;
-    if (!rd(manager + kGpsSlots, slot) || !slot)
+    if (!route_slot(g_follow, slot))
         return false;
     int32_t count = 0;
     if (!rd(slot + kGpsCount, count) || count < 2 || count > kGpsMost)
@@ -988,6 +1190,14 @@ bool read_line(float reach)
         g_line_n = i + 1;
         if (g_line_at[i] > reach)
             break;
+    }
+    uint32_t turn_count = 0;
+    uintptr_t turn_list = 0;
+    if (rd(slot + kGpsTurnCount, turn_count) && rd(slot + kGpsTurnList, turn_list) && turn_count > 0
+        && turn_count <= kGpsTurnsMost && turn_list) {
+        GpsTurn turns[kGpsTurnsMost];
+        if (mem_read(turn_list, turns, static_cast<std::size_t>(turn_count) * sizeof(GpsTurn)))
+            find_turns(turns, turn_count);
     }
     return g_line_n >= 2;
 }
@@ -1055,6 +1265,8 @@ void clear_arrows()
 {
     for (Arrow& a : g_arrows)
         take(a);
+    for (Arrow& a : g_signs)
+        take(a);
     g_want_n = g_want_next = 0;
 }
 
@@ -1078,29 +1290,22 @@ bool ground_under(Point p, float dx, float dy, float& z, float& along, float& ac
     return true;
 }
 
-// Makes the chevron of `a` from its pos and direction. False when the game has none to spare.
-bool lay(Arrow& a)
+bool icon_to_spare()
 {
     uint32_t free_slots = 0, in_use = 0;
-    if (!rd(base() + kIconFreeRva, free_slots) || !rd(base() + kIconsInUseRva, in_use)
-        || free_slots >= static_cast<uint32_t>(kIconSlots) || in_use >= static_cast<uint32_t>(kIconSlots - kIconSpare))
+    if (!rd(base() + kIconFreeRva, free_slots) || !rd(base() + kIconsInUseRva, in_use))
         return false;
-    float z = a.pos.z + kNoGroundLift, along = 0.0f, across = 0.0f;
-    a.grounded = ground_under(a.pos, a.dx, a.dy, z, along, across);
-    if (g_arrows_dead)
-        return false;
-    // No road is steeper than 25 degrees, or rolls more than 12: more is a kerb's or a barrier's face.
-    along = along < -0.466f ? -0.466f : along > 0.466f ? 0.466f : along;
-    across = across < -0.213f ? -0.213f : across > 0.213f ? 0.213f : across;
-    const float c = 1.0f / std::sqrt(1.0f + along * along), l = 1.0f / std::sqrt(1.0f + along * along + across * across);
-    alignas(16) IconDesc d{};
+    return !(free_slots >= static_cast<uint32_t>(kIconSlots) || in_use >= static_cast<uint32_t>(kIconSlots - kIconSpare));
+}
+
+// Has the game make the chevron `d`, for the record `a`: d's x, y and place are set,
+// its z follows from them.
+bool make(Arrow& a, IconDesc& d, float size)
+{
     d.kind = kOurChevron;
-    d.x[0] = a.dx * c, d.x[1] = a.dy * c, d.x[2] = along * c; // along the road
-    d.y[0] = (-a.dx * along - a.dy * across) * l, d.y[1] = (a.dx * across - a.dy * along) * l, d.y[2] = l; // the road's normal
-    d.z[0] = d.x[1] * d.y[2] - d.x[2] * d.y[1], d.z[1] = d.x[2] * d.y[0] - d.x[0] * d.y[2], d.z[2] = d.x[0] * d.y[1] - d.x[1] * d.y[0];
-    d.at[0] = d.at[3] = a.pos.x; // the game's own requests repeat x in the fourth place
-    d.at[1] = a.pos.y;
-    d.at[2] = z + 0.03f + kHalfThick * kArrowSize / l; // its underside just clear of the road
+    d.z[0] = d.x[1] * d.y[2] - d.x[2] * d.y[1], d.z[1] = d.x[2] * d.y[0] - d.x[0] * d.y[2],
+    d.z[2] = d.x[0] * d.y[1] - d.x[1] * d.y[0];
+    d.at[3] = d.at[0]; // the game's own requests repeat x in the fourth place
     uint64_t rax = 0;
     if (!icon_call(base() + kIconCreateRva, {reinterpret_cast<uint64_t>(&d)}, &rax))
         return false;
@@ -1111,14 +1316,65 @@ bool lay(Arrow& a)
     const IconStates list{1, 1, &state, 0};
     if (!icon_call(base() + kIconStateRva, {static_cast<uint64_t>(static_cast<uint32_t>(slot)), reinterpret_cast<uint64_t>(&list)}))
         return false;
-    if (!g_thunk_number
-        || !icon_call(g_thunk_number, {static_cast<uint64_t>(static_cast<uint32_t>(slot)), 0, std::bit_cast<uint32_t>(kArrowSize)}))
+    if (!g_thunk_number || !icon_call(g_thunk_number, {static_cast<uint64_t>(static_cast<uint32_t>(slot)), 0, std::bit_cast<uint32_t>(size)}))
         return false;
     a.slot = slot;
     a.at[0] = d.at[0], a.at[1] = d.at[1], a.at[2] = d.at[2];
     a.shown = kFull;
     ++g_arrows_out;
     return true;
+}
+
+// Which way the sign over `t` points (x) and faces (y). It stands upright, facing the way the
+// route comes in, and points to the turn's side, or half up to it for a keep left or right.
+// False when the line has no direction there.
+bool pose_sign(const Turn& t, IconDesc& d)
+{
+    const Point before = line_point(t.s - kApproach);
+    const float dx = t.at.x - before.x, dy = t.at.y - before.y, length = std::hypot(dx, dy);
+    if (length < 1.0f)
+        return false;
+    const float side = static_cast<float>(t.side) * (t.keep ? 0.70710678f : 1.0f) / length;
+    d.x[0] = -dy * side, d.x[1] = dx * side, d.x[2] = t.keep ? 0.70710678f : 0.0f;
+    d.y[0] = -dx / length, d.y[1] = -dy / length, d.y[2] = 0.0f;
+    return true;
+}
+
+bool lay_sign(Arrow& a, const Turn& t)
+{
+    alignas(16) IconDesc d{};
+    if (!icon_to_spare() || !pose_sign(t, d))
+        return false;
+    float z = t.at.z, along = 0.0f, across = 0.0f;
+    ground_under(t.at, 1.0f, 0.0f, z, along, across); // no road loaded there yet: the route's own height
+    if (g_arrows_dead)
+        return false;
+    d.at[0] = t.at.x, d.at[1] = t.at.y, d.at[2] = z + kSignHeight;
+    a.anchor = t.at;
+    a.side = t.side;
+    return make(a, d, kSignSize);
+}
+
+// Makes the chevron of `a` from its pos and direction. False when the game has none to spare.
+bool lay(Arrow& a)
+{
+    if (!icon_to_spare())
+        return false;
+    float z = a.pos.z + kNoGroundLift, along = 0.0f, across = 0.0f;
+    a.grounded = ground_under(a.pos, a.dx, a.dy, z, along, across);
+    if (g_arrows_dead)
+        return false;
+    // No road is steeper than 25 degrees, or rolls more than 12: more is a kerb's or a barrier's face.
+    along = along < -0.466f ? -0.466f : along > 0.466f ? 0.466f : along;
+    across = across < -0.213f ? -0.213f : across > 0.213f ? 0.213f : across;
+    const float c = 1.0f / std::sqrt(1.0f + along * along), l = 1.0f / std::sqrt(1.0f + along * along + across * across);
+    alignas(16) IconDesc d{};
+    d.x[0] = a.dx * c, d.x[1] = a.dy * c, d.x[2] = along * c; // along the road
+    d.y[0] = (-a.dx * along - a.dy * across) * l, d.y[1] = (a.dx * across - a.dy * along) * l, d.y[2] = l; // the road's normal
+    d.at[0] = a.pos.x;
+    d.at[1] = a.pos.y;
+    d.at[2] = z + 0.03f + kHalfThick * kArrowSize / l; // its underside just clear of the road
+    return make(a, d, kArrowSize);
 }
 
 // --- the colour ---
@@ -1217,8 +1473,42 @@ void colour(int to)
     }
 }
 
+// --- the turn signals ---
+
+// Has the vehicle signal `side`. Asked again twice a second, in case the game took the light
+// back: setting an indicator that is on already does nothing (read in the title's code,
+// RVA 0x6C4F0).
+void signal(int side, uint64_t now)
+{
+    if (g_signals_dead || (side == g_signalled && (!side || now - g_signalled_at < 500)))
+        return;
+    auto indicator = [](const uint64_t* vehicle, int which, bool on) {
+        Call c;
+        c.push_u64(vehicle[0]); // an entity handle is two cells
+        c.push_u64(vehicle[1]);
+        c.push_u64(which > 0);
+        c.push_u64(on);
+        Frame frame{c.args, c.returns, c.count, 0};
+        if (native_call(base() + n_indicator, &frame))
+            return;
+        g_signals_dead = true;
+        logf("signals: the indicators' native faulted: no turn signals until the game restarts");
+    };
+    if (g_signalled && side != g_signalled)
+        indicator(g_signalled_on, g_signalled, false);
+    if (side && !g_signals_dead) {
+        g_signalled_on[0] = g_vehicle[0].load(), g_signalled_on[1] = g_vehicle[1].load();
+        indicator(g_signalled_on, side, true);
+    }
+    if (side != g_signalled)
+        logf("signals: %s", side > 0 ? "left" : side < 0 ? "right" : "off");
+    g_signalled = side;
+    g_signalled_at = now;
+}
+
 // --- each tick ---
 
+// Twice a second. True when what lies on the route has to be laid afresh.
 bool arrow_settings(uint64_t now)
 {
     if (g_set_read && now - g_set_read < 500)
@@ -1228,26 +1518,86 @@ bool arrow_settings(uint64_t now)
         const int value = cfg_int(id, otherwise);
         return value < least || value > most ? otherwise : value;
     };
+    auto choice = [](pengvin_config_id_t id, int otherwise, int most) {
+        const int value = cfg_choice(id, otherwise);
+        return value < 0 || value > most ? otherwise : value;
+    };
     ArrowSet now_set;
     now_set.on = cfg_bool(cfg.arrows, true);
+    now_set.signs = cfg_bool(cfg.turn_signs, true);
+    now_set.signals = cfg_bool(cfg.turn_signals, true);
     now_set.pulse = cfg_bool(cfg.arrows_pulse, true);
-    now_set.colour = number(cfg.arrows_colour, 7, 0, kArrowColourCount - 1);
+    now_set.mission = cfg_bool(cfg.arrows_mission, true);
+    now_set.mission_colour = choice(cfg.arrows_mission_colour, 9, kArrowColourCount - 1);
+    now_set.colour = choice(cfg.arrows_colour, 7, kArrowColourCount - 1);
     now_set.spacing = number(cfg.arrows_spacing, 5, 3, 10);
     now_set.reach = number(cfg.arrows_distance, 200, 50, 600);
     if (now_set.reach > (kArrowMost - 3) * now_set.spacing)
         now_set.reach = (kArrowMost - 3) * now_set.spacing; // as far as the game's icons go
-    const bool changed = now_set.spacing != g_set.spacing || now_set.reach != g_set.reach; // what lays them afresh
+    const bool changed = now_set.spacing != g_set.spacing || now_set.reach != g_set.reach || now_set.on != g_set.on
+        || now_set.signs != g_set.signs;
     g_set = now_set;
     return changed;
 }
 
-void layout(Point car)
+// Which slot to follow, `own` and `mission` saying whether each holds a route now. The
+// player's own waypoint comes first and takes over at once.
+int followed(bool own, bool mission, uint64_t now)
+{
+    if (own)
+        g_own_held = now;
+    if (mission)
+        g_mission_held = now;
+    if (own || !g_set.mission)
+        return kWaypointSlot;
+    if (g_follow == kMissionSlot)
+        return kMissionSlot;
+    return mission && (!g_own_held || now - g_own_held >= kOwnHeldMs) ? kMissionSlot : kWaypointSlot;
+}
+
+// A sign over each turn within reach.
+void layout_signs(float here)
+{
+    for (Arrow& a : g_signs) {
+        if (a.slot < 0)
+            continue;
+        const Turn* t = std::find_if(g_turns, g_turns + g_turn_n, [&](const Turn& e) { return same_turn(e, a.side, a.anchor); });
+        a.ahead = t < g_turns + g_turn_n ? t->s - here : 0.0f;
+        if (a.ahead < kGone)
+            take(a);
+    }
+    for (int i = 0; i < g_turn_n && !g_arrows_dead; ++i) {
+        const Turn& t = g_turns[i];
+        if (t.s - here < kFirst || t.s - here > kSignReach
+            || std::any_of(std::begin(g_signs), std::end(g_signs), [&](const Arrow& a) { return a.slot >= 0 && same_turn(t, a.side, a.anchor); }))
+            continue;
+        Arrow* a = std::find_if(std::begin(g_signs), std::end(g_signs), [](const Arrow& e) { return e.slot < 0; });
+        if (a == std::end(g_signs))
+            break;
+        a->ahead = t.s - here;
+        if (lay_sign(*a, t))
+            logf("sign: %s%s, %.0f m ahead", t.keep ? "keep " : "", t.side > 0 ? "left" : "right", a->ahead);
+    }
+}
+
+// Which arrows are still on the route ahead, and where new ones are wanted. The signs and
+// the signal too.
+void layout(Point car, float speed)
 {
     const float spacing = static_cast<float>(g_set.spacing), reach = static_cast<float>(g_set.reach);
-    if (!read_line(reach + 120.0f))
+    if (!read_line(std::max(reach, kSignReach) + 120.0f))
         return; // no route to read just now: the arrows stay
     float off = 0.0f, base = -1.0f, nearest = 1e9f;
     const float here = along_line(car, 0.0f, 80.0f, off);
+    choose_signal(g_signal, car, here, off, speed);
+    if (g_follow == kMissionSlot && off > kMissionNear) {
+        clear_arrows();
+        return;
+    }
+    if (g_set.signs)
+        layout_signs(here);
+    if (!g_set.on)
+        return;
     for (Arrow& a : g_arrows) {
         if (a.slot < 0)
             continue;
@@ -1300,7 +1650,7 @@ void look(uint64_t now)
 {
     Call me;
     if (!me.run(n_player_ped) || !(me.returns[0] | me.returns[1])) {
-        g_target = 0;
+        g_target = g_signal.side = 0;
         return;
     }
     if (now - g_state_read >= 250) {
@@ -1311,12 +1661,31 @@ void look(uint64_t now)
         in.push_u64(0);
         in.push_u64(0);
         in.push_u64(0);
-        g_driving = in.run(n_in_vehicle) && (in.returns[0] & 0xFF);
-        g_route = slot_flag(n_has, kWaypointSlot);
-        g_pending = slot_flag(n_pending, kWaypointSlot);
+        g_driving = in.run(n_in_vehicle) && (in.returns[0] & 0xFF) && g_wheel != Wheel::Other; // no arrows for a passenger
+        const bool own = slot_flag(n_has, kWaypointSlot), own_pending = slot_flag(n_pending, kWaypointSlot);
+        bool mission = g_set.mission && slot_flag(n_has, kMissionSlot);
+        if (mission) { // a race has chevrons of its own
+            uintptr_t slot_addr = 0;
+            uint8_t kind = 0;
+            mission = route_slot(kMissionSlot, slot_addr) && rd<uint8_t>(slot_addr + kGpsKind, kind) && kind != kGpsThroughPoints;
+        }
+        if (const int slot = followed(own || own_pending, mission, now); slot != g_follow) {
+            clear_arrows(); // they lie along the other route, in its colour
+            g_strength = 0;
+            g_layout_at = 0;
+            g_follow = slot;
+            logf("arrows: along %s route", slot == kMissionSlot ? "the mission's" : "the waypoint's");
+        }
+        if (g_follow == kMissionSlot) {
+            g_route = mission || now - g_mission_held < kMissionHeldMs;
+            g_pending = slot_flag(n_pending, kMissionSlot);
+        } else {
+            g_route = own;
+            g_pending = own_pending;
+        }
     }
     if (!g_driving || !g_route) {
-        g_target = 0;
+        g_target = g_signal.side = 0;
         return;
     }
     Call where;
@@ -1341,14 +1710,25 @@ void look(uint64_t now)
         return;
     g_layout_car = car;
     g_layout_at = now;
-    layout(car);
+    float speed = 0.0f;
+    if (g_set.signals) {
+        Call fast;
+        fast.push_u64(me.returns[0]);
+        fast.push_u64(me.returns[1]);
+        if (!arrow_native(n_speed, fast))
+            return;
+        speed = std::bit_cast<float>(static_cast<uint32_t>(fast.returns[0]));
+    }
+    layout(car, speed);
 }
 
 void arrows_step()
 {
     const uint64_t now = now_ms();
     const bool changed = arrow_settings(now);
-    if (!g_set.on) {
+    if (!g_set.on && !g_set.signs && !g_set.signals) {
+        g_signal.side = 0;
+        signal(0, now);
         if (g_arrows_live) {
             clear_arrows();
             colour(-1);
@@ -1373,16 +1753,18 @@ void arrows_step()
             return;
         }
         g_arrows_live = true;
-        logf("arrows: on, %d m apart as far as %d m", g_set.spacing, g_set.reach);
+        logf("arrows: %s, %d m apart as far as %d m; over turns: %s; turn signals: %s", g_set.on ? "on" : "off", g_set.spacing,
+             g_set.reach, g_set.signs ? "on" : "off", g_set.signals ? "on" : "off");
     }
     if (changed)
         clear_arrows(); // laid afresh with the new spacing and reach
-    if (g_colour != g_set.colour)
-        colour(g_set.colour);
     if (now - g_looked >= 66) {
         g_looked = now;
         look(now);
     }
+    signal(g_set.signals && (g_vehicle[0].load() | g_vehicle[1].load()) ? g_signal.side : 0, now);
+    if (const int want = g_follow == kMissionSlot ? g_set.mission_colour : g_set.colour; g_colour != want)
+        colour(want); // after look, which chooses the route, and before any arrow is laid along it
     if (g_target)
         for (int laid = 0; laid < kLayPerTick && g_want_next < g_want_n && !g_arrows_dead; ++g_want_next, ++laid) {
             Arrow* a = std::find_if(std::begin(g_arrows), std::end(g_arrows), [](const Arrow& r) { return r.slot < 0; });
@@ -1410,19 +1792,23 @@ void arrows_step()
     // Strength: all of them fade together when they go or come, and each fades as the car reaches it.
     if (g_strength != g_target)
         g_strength += g_target > g_strength ? 1 : -1;
-    for (Arrow& a : g_arrows) {
+    auto fade = [](Arrow& a) {
         if (a.slot < 0)
-            continue;
+            return;
         const float share = (a.ahead - kGone) / kFadeOver;
         const int near_step = share >= 1.0f ? kFull : share <= 0.0f ? 0 : static_cast<int>(std::ceil(share * kFull));
         const int want = near_step < g_strength ? near_step : g_strength;
         if (want == a.shown)
-            continue;
+            return;
         if (ours(a) && g_thunk_fade)
             icon_call(g_thunk_fade, {static_cast<uint64_t>(static_cast<uint32_t>(a.slot)), 0,
                                      std::bit_cast<uint32_t>(static_cast<float>(want) / kFull)});
         a.shown = static_cast<uint8_t>(want);
-    }
+    };
+    for (Arrow& a : g_arrows)
+        fade(a);
+    for (Arrow& a : g_signs)
+        fade(a);
     if (!g_strength && !g_target && g_arrows_out)
         clear_arrows();
 }
@@ -1433,11 +1819,13 @@ void arrows_step_guarded(uintptr_t) { arrows_step(); }
 // ends them, with the arrows already out left where they are.
 void arrows_tick()
 {
-    if (g_arrows_dead)
+    if (g_arrows_dead) {
+        signal(0, now_ms()); // not left blinking
         return;
-    uint32_t signal = 0;
+    }
+    uint32_t sig = 0;
     uintptr_t at = 0;
-    if (!H->memory_ext.run_guarded(H->memory_ext.ctx, &arrows_step_guarded, 0, &signal, &at)) {
+    if (!H->memory_ext.run_guarded(H->memory_ext.ctx, &arrows_step_guarded, 0, &sig, &at)) {
         g_arrows_dead = true;
         logf("arrows: a fault in the game's icons or route: no arrows until the game restarts");
     }
@@ -1446,23 +1834,9 @@ void arrows_tick()
 // --- settings UI (menu rows, PengVIn settings tab and overlay panel) ---
 
 constexpr int kZoomStep = 10, kZoomLeast = 30, kZoomMost = 300;
-constexpr int kRows = 12;
-
+constexpr int kTabCount = 4;
+const char* const kTabs[kTabCount] = {"Routes", "Arrows", "Turns", "Minimap"};
 const int kToggleDefaults[] = {1, 1, 0};
-const char* const kLabels[kRows] = {
-    "Preset",
-    "Allow wrong-way roads",
-    "Route to the better side of the pin",
-    "Shortest distance, not quickest",
-    "Avoid highways",
-    "Minimap zoom on foot",
-    "Minimap zoom driving",
-    "Route arrows on the road",
-    "Arrow colour",
-    "Arrow spacing",
-    "Arrow distance",
-    "Arrows pulse",
-};
 struct Preset {
     const char* name;
     int values[3];
@@ -1474,12 +1848,84 @@ constexpr Preset kPresets[] = {
     {"Legal", {0, 1, 0}},
 };
 constexpr int kPresetCount = static_cast<int>(std::size(kPresets));
+const char* const kPresetNames[] = {"Default", "Smart", "Shortest", "Legal"};
 const char* const kArrowColourNames[] = {"Route", "White", "Yellow", "Orange", "Red", "Pink", "Purple", "Blue", "Green", "Race pink"};
 const char* const kHighways[] = {"Off", "Bicycles, scooters", "Always"};
-struct Number {
-    int otherwise, least, most, step;
+struct Look {
+    float r, g, b;
 };
-Number kArrowNumbers[] = {{5, 3, 10, 1}, {200, 50, 600, 50}};
+// Roughly how each arrow colour looks, for the swatch beside the colour name (the game's own
+// colours are its to change with colour-blind settings).
+constexpr Look kArrowLooks[] = {{168 / 255.f, 84 / 255.f, 243 / 255.f},  {240 / 255.f, 240 / 255.f, 240 / 255.f},
+                                {240 / 255.f, 200 / 255.f, 80 / 255.f},  {255 / 255.f, 133 / 255.f, 85 / 255.f},
+                                {224 / 255.f, 50 / 255.f, 50 / 255.f},   {255 / 255.f, 142 / 255.f, 200 / 255.f},
+                                {132 / 255.f, 102 / 255.f, 226 / 255.f}, {93 / 255.f, 182 / 255.f, 229 / 255.f},
+                                {114 / 255.f, 204 / 255.f, 114 / 255.f}, {255 / 255.f, 60 / 255.f, 170 / 255.f}};
+static_assert(std::size(kArrowLooks) == std::size(kArrowColourNames));
+
+// The menu's options: a new one is a line here. With `choices` the value is one of those names,
+// without and `most` 1 it is a switch, else a number. `needs` is the switch without which the row
+// does nothing (its control is greyed out and the help line says so).
+struct Row {
+    int tab;
+    const char* label;
+    const char* help;
+    pengvin_config_id_t ConfigIds::*setting; // null is the preset
+    int otherwise, least, most, step;
+    const char* const* choices;
+    const char* unit;
+    pengvin_config_id_t ConfigIds::*needs;
+};
+constexpr Row kRows[] = {
+    {0, "Preset", "Sets the three switches below together. Default leaves routes to the game.", nullptr, 1, 0, kPresetCount - 1, 1,
+     kPresetNames, nullptr, nullptr},
+    {0, "Wrong-way roads", "Routes may go against one-way streets.", &ConfigIds::ignore_one_way, 1, 0, 1, 1, nullptr, nullptr, nullptr},
+    {0, "Better side of the pin", "Goes to a spot a few metres from your pin when the way there is much shorter.", &ConfigIds::best_side,
+     1, 0, 1, 1, nullptr, nullptr, nullptr},
+    {0, "Shortest distance", "Plans by metres. Off plans by time, as the game does.", &ConfigIds::shortest_distance, 0, 0, 1, 1, nullptr,
+     nullptr, nullptr},
+    {0, "Avoid highways", "Keeps routes off highways, unless there is no other way.", &ConfigIds::avoid_highways, 1, 0, 2, 1, kHighways,
+     nullptr, nullptr},
+    {1, "Route arrows", "Arrows on the road along your route, while you drive.", &ConfigIds::arrows, 1, 0, 1, 1, nullptr, nullptr,
+     nullptr},
+    {1, "Colour", "The arrows' colour. Route is the colour of the minimap's line.", &ConfigIds::arrows_colour, 7, 0,
+     kArrowColourCount - 1, 1, kArrowColourNames, nullptr, nullptr},
+    {1, "Spacing", "From one arrow to the next. Wider spacing lets them reach further.", &ConfigIds::arrows_spacing, 5, 3, 10, 1, nullptr,
+     " m", &ConfigIds::arrows},
+    {1, "Distance", "How far ahead the arrows reach. At 5 m spacing the game has enough for 320 m.", &ConfigIds::arrows_distance, 200, 50,
+     600, 50, nullptr, " m", &ConfigIds::arrows},
+    {1, "Pulse", "A wave runs along the arrows, away from you. Off keeps them still.", &ConfigIds::arrows_pulse, 1, 0, 1, 1, nullptr,
+     nullptr, &ConfigIds::arrows},
+    {1, "On mission routes", "Arrows along a mission's route too, when you have no waypoint of your own.", &ConfigIds::arrows_mission, 1,
+     0, 1, 1, nullptr, nullptr, nullptr},
+    {1, "Mission colour", "The arrows' colour on a mission's route.", &ConfigIds::arrows_mission_colour, 9, 0, kArrowColourCount - 1, 1,
+     kArrowColourNames, nullptr, nullptr},
+    {2, "Floating arrows", "Arrows in the air over the turns ahead.", &ConfigIds::turn_signs, 1, 0, 1, 1, nullptr, nullptr, nullptr},
+    {2, "Automatic turn signals", "Your vehicle signals by itself before a turn on the route.", &ConfigIds::turn_signals, 1, 0, 1, 1,
+     nullptr, nullptr, nullptr},
+    {3, "Zoom on foot", "100% is the game's own. Higher is closer, lower shows more of the map.", &ConfigIds::minimap_zoom, 100, 30, 300,
+     10, nullptr, "%", nullptr},
+    {3, "Zoom while driving", "100% is the game's own. Higher is closer, lower shows more of the map.", &ConfigIds::minimap_zoom_driving,
+     100, 30, 300, 10, nullptr, "%", nullptr},
+};
+
+constexpr int rows_in(int tab)
+{
+    int count = 0;
+    for (const Row& row : kRows)
+        count += row.tab == tab;
+    return count;
+}
+constexpr int most_rows()
+{
+    int most = 0;
+    for (int t = 0; t < kTabCount; ++t)
+        most = std::max(most, rows_in(t));
+    return most;
+}
+static_assert(rows_in(0) == 5 && rows_in(1) == 7 && rows_in(2) == 2 && rows_in(3) == 2, "menu rows per tab");
+constexpr int kMenuWidth = 500, kHeader = 44, kTabBar = 38, kRowHeight = 40, kHelp = 58, kFooter = 32, kLeft = 20, kRight = 16;
+constexpr int kHeight = kHeader + kTabBar + most_rows() * kRowHeight + kHelp + kFooter;
 
 pengvin_config_id_t toggle_id(int i)
 {
@@ -1487,12 +1933,6 @@ pengvin_config_id_t toggle_id(int i)
 }
 int get_toggle(int i) { return cfg_bool(toggle_id(i), kToggleDefaults[i]) ? 1 : 0; }
 void set_toggle(int i, int value) { cfg_set_bool(toggle_id(i), value != 0); }
-
-int arrow_colour()
-{
-    const int value = cfg_choice(cfg.arrows_colour, 7);
-    return value < 0 || value >= kArrowColourCount ? 7 : value;
-}
 
 int preset()
 {
@@ -1506,75 +1946,67 @@ int preset()
     return -1;
 }
 
-pengvin_config_id_t arrow_number_id(int row)
+void choose_preset(int p) { for (int i = 0; i < 3; ++i) set_toggle(i, kPresets[p].values[i]); }
+
+// The nth row of a tab.
+const Row& row_at(int tab, int n)
 {
-    return row == 9 ? cfg.arrows_spacing : cfg.arrows_distance;
+    for (const Row& row : kRows)
+        if (row.tab == tab && n-- == 0)
+            return row;
+    return kRows[0];
 }
 
-// Left, right or Enter on the chosen row.
-void change(int row, int by)
+bool is_switch(const Row& row) { return !row.choices && row.most == 1; }
+
+// The row's value; the preset's is -1 when the switches match none.
+int value_of(const Row& row)
 {
-    if (row == 0) {
-        const int now = preset();
-        const Preset& next = kPresets[now < 0 ? 0 : (now + by + kPresetCount) % kPresetCount];
-        for (int i = 0; i < 3; ++i)
-            set_toggle(i, next.values[i]);
-    } else if (row <= 3) {
-        set_toggle(row - 1, !get_toggle(row - 1));
-    } else if (row == 4) {
-        cfg_set_choice(cfg.avoid_highways, (avoid_highways() + by + 3) % 3);
-    } else if (row <= 6) {
-        const pengvin_config_id_t id = row == 5 ? cfg.minimap_zoom : cfg.minimap_zoom_driving;
-        const int percent = cfg_int(id, 100) / kZoomStep * kZoomStep + by * kZoomStep;
-        cfg_set_int(id, percent < kZoomLeast ? kZoomLeast : percent > kZoomMost ? kZoomMost : percent);
-    } else if (row == 7) {
-        cfg_set_bool(cfg.arrows, !cfg_bool(cfg.arrows, true));
-    } else if (row == 8) {
-        cfg_set_choice(cfg.arrows_colour, (arrow_colour() + by + kArrowColourCount) % kArrowColourCount);
-    } else if (row == 11) {
-        cfg_set_bool(cfg.arrows_pulse, !cfg_bool(cfg.arrows_pulse, true));
-    } else {
-        const Number& n = kArrowNumbers[row - 9];
-        const pengvin_config_id_t id = arrow_number_id(row);
-        const int value = cfg_int(id, n.otherwise) + by * n.step;
-        cfg_set_int(id, value < n.least ? n.least : value > n.most ? n.most : value);
+    if (!row.setting)
+        return preset();
+    if (is_switch(row))
+        return cfg_bool(cfg.*(row.setting), row.otherwise != 0) ? 1 : 0;
+    if (row.choices) {
+        const int value = cfg_choice(cfg.*(row.setting), row.otherwise);
+        return value < row.least || value > row.most ? row.otherwise : value;
+    }
+    return cfg_int(cfg.*(row.setting), row.otherwise);
+}
+
+void set_row(const Row& row, int value)
+{
+    if (!row.setting)
+        return;
+    if (is_switch(row))
+        cfg_set_bool(cfg.*(row.setting), value != 0);
+    else if (row.choices)
+        cfg_set_choice(cfg.*(row.setting), value);
+    else
+        cfg_set_int(cfg.*(row.setting), value);
+}
+
+// Left (-1), right or Enter (1). Names and switches go round at the ends, numbers stop there.
+void change(const Row& row, int by)
+{
+    const int now = value_of(row), count = row.most + 1;
+    if (!row.setting) {
+        choose_preset(now < 0 ? 0 : (now + by + count) % count);
+    } else if (row.choices || is_switch(row)) {
+        set_row(row, (now + by + count) % count);
+    } else { // to the next multiple of the step, from wherever the setting put it
+        const int to = (by < 0 ? (now + row.step - 1) / row.step - 1 : now / row.step + 1) * row.step;
+        set_row(row, std::clamp(to, row.least, row.most));
     }
 }
 
-void value_text(int row, char* out, std::size_t size)
-{
-    if (row == 0) {
-        const int p = preset();
-        std::snprintf(out, size, "< %s >", p < 0 ? "Custom" : kPresets[p].name);
-    } else if (row <= 3) {
-        std::snprintf(out, size, "%s", get_toggle(row - 1) ? "ON" : "OFF");
-    } else if (row == 4) {
-        std::snprintf(out, size, "< %s >", kHighways[avoid_highways()]);
-    } else if (row <= 6) {
-        const pengvin_config_id_t id = row == 5 ? cfg.minimap_zoom : cfg.minimap_zoom_driving;
-        std::snprintf(out, size, "< %d%% >", cfg_int(id, 100));
-    } else if (row == 7) {
-        std::snprintf(out, size, "%s", cfg_bool(cfg.arrows, true) ? "ON" : "OFF");
-    } else if (row == 8) {
-        std::snprintf(out, size, "< %s >", kArrowColourNames[arrow_colour()]);
-    } else if (row == 11) {
-        std::snprintf(out, size, "%s", cfg_bool(cfg.arrows_pulse, true) ? "ON" : "OFF");
-    } else {
-        std::snprintf(out, size, "< %d m >", cfg_int(arrow_number_id(row), kArrowNumbers[row - 9].otherwise));
-    }
-}
-
-void apply_preset(int index)
-{
-    for (int i = 0; i < 3; ++i)
-        set_toggle(i, kPresets[index].values[i]);
-}
+void apply_preset(int index) { choose_preset(index); }
 
 void on_preset_button(uintptr_t user, pengvin_config_id_t) { apply_preset(static_cast<int>(user)); }
 
 // --- the in-game menu ---
 
 std::atomic<bool> g_menu_open{false};
+std::atomic<int> g_menu_tab{0};
 std::atomic<int> g_menu_row{0};
 
 void on_open_action(uintptr_t, pengvin_action_id_t) { g_menu_open = !g_menu_open; }
@@ -1585,13 +2017,17 @@ bool on_key(uintptr_t, uint8_t vk, bool down, uint16_t, uint8_t)
 {
     if (!down || !g_menu_open.load())
         return false;
+    const int tab = g_menu_tab.load();
     int row = g_menu_row.load();
+    const int rows = rows_in(tab);
     switch (vk) {
-    case PENGVIN_VK_UP: row = (row + kRows - 1) % kRows; g_menu_row = row; return true;
-    case PENGVIN_VK_DOWN: row = (row + 1) % kRows; g_menu_row = row; return true;
-    case PENGVIN_VK_LEFT: change(row, -1); return true;
+    case PENGVIN_VK_UP: row = (row + rows - 1) % rows; g_menu_row = row; return true;
+    case PENGVIN_VK_DOWN: row = (row + 1) % rows; g_menu_row = row; return true;
+    case PENGVIN_VK_LEFT: change(row_at(tab, row), -1); return true;
     case PENGVIN_VK_RIGHT:
-    case PENGVIN_VK_RETURN: change(row, 1); return true;
+    case PENGVIN_VK_RETURN: change(row_at(tab, row), 1); return true;
+    case 'Q':
+    case 'E': g_menu_tab = (tab + (vk == 'E' ? 1 : kTabCount - 1)) % kTabCount; g_menu_row = 0; return true;
     case PENGVIN_VK_BACK:
     case PENGVIN_VK_ESCAPE: menu_close(); return true;
     default: return false;
@@ -1628,6 +2064,13 @@ float text_height(const pengvin_overlay_t* surface, float scale)
     return h;
 }
 
+float text_width(const pengvin_overlay_t* surface, const char* text, float scale)
+{
+    float w = 0.0f;
+    surface->measure(surface->ctx, utf8(text), scale, &w, nullptr);
+    return w;
+}
+
 void draw_text(const pengvin_overlay_t* surface, float x, float y, const char* text, float scale, float r, float g, float b, float a,
                int32_t align)
 {
@@ -1643,9 +2086,7 @@ void overlay_paint(uintptr_t, const pengvin_overlay_t* surface)
         return;
     // Sizes follow the output height, as the Windows panel follows the game window (1080 lines at 1.0).
     const float s = std::max(0.6f, vh / 1080.0f);
-    const int kWidth = 460, kHeader = 46, kRowHeight = 34, kFooter = 30;
-    const float x = 48.0f * s, y = 180.0f * s, w = static_cast<float>(kWidth) * s;
-    const float h = static_cast<float>(kHeader + kRows * kRowHeight + kFooter) * s;
+    const float x = 48.0f * s, y = 180.0f * s, w = static_cast<float>(kMenuWidth) * s, h = static_cast<float>(kHeight) * s;
     const float alpha = 238.0f / 255.0f;
 
     auto rect = [&](float rx, float ry, float rw, float rh, float r, float g, float b, float a) {
@@ -1654,54 +2095,172 @@ void overlay_paint(uintptr_t, const pengvin_overlay_t* surface)
     const float accent_r = 0.0f / 255.0f, accent_g = 140.0f / 255.0f, accent_b = 255.0f / 255.0f;
     const float text_r = 235.0f / 255.0f, text_g = 240.0f / 255.0f, text_b = 248.0f / 255.0f;
     const float dim_r = 130.0f / 255.0f, dim_g = 142.0f / 255.0f, dim_b = 160.0f / 255.0f;
+    const float chosen_r = 12.0f / 255.0f, chosen_g = 36.0f / 255.0f, chosen_b = 62.0f / 255.0f;
+    const float track_r = 44.0f / 255.0f, track_g = 52.0f / 255.0f, track_b = 66.0f / 255.0f;
+    const float idle_r = 92.0f / 255.0f, idle_g = 102.0f / 255.0f, idle_b = 118.0f / 255.0f;
 
     rect(x, y, w, h, 8.0f / 255.0f, 10.0f / 255.0f, 14.0f / 255.0f, alpha);
     rect(x, y, 4.0f * s, h, accent_r, accent_g, accent_b, alpha);
-    rect(x, y + static_cast<float>(kHeader - 2) * s, w, 2.0f * s, accent_r, accent_g, accent_b, alpha);
 
     const float scale_title = fit_text_scale(surface, 22.0f * s);
-    const float scale_row = fit_text_scale(surface, 17.0f * s);
+    const float scale_body = fit_text_scale(surface, 17.0f * s);
+    const float scale_small = fit_text_scale(surface, 15.0f * s);
     const float title_h = text_height(surface, scale_title);
-    const float row_h = text_height(surface, scale_row);
+    const float body_h = text_height(surface, scale_body);
+    const float small_h = text_height(surface, scale_small);
 
-    draw_text(surface, x + 18.0f * s, y + (static_cast<float>(kHeader - 2) * s - title_h) * 0.5f, "x3GPS", scale_title, accent_r, accent_g,
+    const float left = x + static_cast<float>(kLeft) * s, right = x + w - static_cast<float>(kRight) * s;
+    const float tabs_top = y + static_cast<float>(kHeader) * s;
+    const float rows_top = y + static_cast<float>(kHeader + kTabBar) * s;
+
+    draw_text(surface, left, y + (static_cast<float>(kHeader) * s - title_h) * 0.5f, "x3GPS", scale_title, accent_r, accent_g,
               accent_b, alpha, 0);
-    draw_text(surface, x + w - 14.0f * s, y + (static_cast<float>(kHeader - 2) * s - title_h) * 0.5f, X3GPS_VERSION, scale_row, dim_r,
-              dim_g, dim_b, alpha, 2);
+    draw_text(surface, right, y + (static_cast<float>(kHeader) * s - small_h) * 0.5f, X3GPS_VERSION, scale_small, dim_r, dim_g,
+              dim_b, alpha, 2);
 
+    // The tabs, between the keys that change them.
+    const float key = 22.0f * s, key_top = tabs_top + 7.0f * s;
+    rect(left, key_top, key, key, track_r, track_g, track_b, alpha);
+    draw_text(surface, left + key * 0.5f, key_top + (key - small_h) * 0.5f, "Q", scale_small, text_r, text_g, text_b, alpha, 1);
+    rect(right - key, key_top, key, key, track_r, track_g, track_b, alpha);
+    draw_text(surface, right - key * 0.5f, key_top + (key - small_h) * 0.5f, "E", scale_small, text_r, text_g, text_b, alpha, 1);
+    rect(x + 4.0f * s, rows_top - 1.0f * s, w - 4.0f * s, 1.0f * s, track_r, track_g, track_b, alpha);
+    const float first = left + key + 8.0f * s, last = right - key - 8.0f * s;
+    const int tab = g_menu_tab.load();
+    for (int t = 0; t < kTabCount; ++t) {
+        const float from = first + (last - first) * static_cast<float>(t) / kTabCount;
+        const float to = first + (last - first) * static_cast<float>(t + 1) / kTabCount;
+        const bool active = t == tab;
+        draw_text(surface, (from + to) * 0.5f, tabs_top + (static_cast<float>(kTabBar - 3) * s - small_h) * 0.5f, kTabs[t],
+                  scale_small, active ? text_r : dim_r, active ? text_g : dim_g, active ? text_b : dim_b, alpha, 1);
+        if (active)
+            rect(from, rows_top - 3.0f * s, to - from, 3.0f * s, accent_r, accent_g, accent_b, alpha);
+    }
+
+    const int rows = rows_in(tab);
     const int chosen_row = g_menu_row.load();
-    for (int row = 0; row < kRows; ++row) {
-        const float row_top = y + static_cast<float>(kHeader + row * kRowHeight) * s;
-        const float row_hh = static_cast<float>(kRowHeight) * s;
-        const bool chosen = row == chosen_row;
+    for (int n = 0; n < rows; ++n) {
+        const Row& row = row_at(tab, n);
+        const float top = rows_top + static_cast<float>(n * kRowHeight) * s;
+        const float bottom = top + static_cast<float>(kRowHeight) * s;
+        const float middle = (top + bottom) * 0.5f;
+        const bool chosen = n == chosen_row;
+        const bool idle = row.needs && !cfg_bool(cfg.*(row.needs), true);
+        const float lit_r = idle ? idle_r : accent_r, lit_g = idle ? idle_g : accent_g, lit_b = idle ? idle_b : accent_b;
+        const int value = value_of(row);
         if (chosen)
-            rect(x + 4.0f * s, row_top, w - 4.0f * s, row_hh, accent_r, accent_g, accent_b, alpha);
-        char value[48] = {};
-        value_text(row, value, sizeof value);
-        const bool off = row == 11 ? !cfg_bool(cfg.arrows_pulse, true)
-            : row == 7 ? !cfg_bool(cfg.arrows, true)
-            : row == 4 ? !avoid_highways()
-            : row >= 1 && row <= 3 ? !get_toggle(row - 1) : false;
-        const float ty = row_top + (row_hh - row_h) * 0.5f;
-        draw_text(surface, x + 18.0f * s, ty, kLabels[row], scale_row, chosen ? 0.0f : text_r, chosen ? 0.0f : text_g,
-                  chosen ? 0.0f : text_b, alpha, 0);
-        draw_text(surface, x + w - 14.0f * s, ty, value, scale_row, chosen ? 0.0f : off ? dim_r : accent_r,
-                  chosen ? 0.0f : off ? dim_g : accent_g, chosen ? 0.0f : off ? dim_b : accent_b, alpha, 2);
+            rect(x + 4.0f * s, top, w - 4.0f * s, bottom - top, chosen_r, chosen_g, chosen_b, alpha);
+        const float ty = top + (static_cast<float>(kRowHeight) * s - body_h) * 0.5f;
+        draw_text(surface, left, ty, row.label, scale_body, idle ? idle_r : text_r, idle ? idle_g : text_g, idle ? idle_b : text_b,
+                  alpha, 0);
+
+        if (is_switch(row)) {
+            const float start = right - 46.0f * s, half = 10.0f * s;
+            rect(start, middle - half, right - start, half * 2.0f, value ? lit_r : track_r, value ? lit_g : track_g,
+                 value ? lit_b : track_b, alpha);
+            const float knob = value ? right - 24.0f * s : start + 3.0f * s;
+            rect(knob, middle - half + 3.0f * s, 21.0f * s, half * 2.0f - 6.0f * s, value ? text_r : dim_r,
+                 value ? text_g : dim_g, value ? text_b : dim_b, alpha);
+        } else if (row.choices && row.most < 4) { // few enough to show them all
+            float at = right;
+            for (int c = row.most; c >= 0; --c) {
+                const float wide = text_width(surface, row.choices[c], scale_small) + 22.0f * s;
+                if (c == value)
+                    rect(at - wide, middle - 13.0f * s, wide, 26.0f * s, lit_r, lit_g, lit_b, alpha);
+                draw_text(surface, at - wide * 0.5f, top + (static_cast<float>(kRowHeight) * s - small_h) * 0.5f, row.choices[c],
+                          scale_small, c == value ? 0.0f : dim_r, c == value ? 0.0f : dim_g, c == value ? 0.0f : dim_b, alpha, 1);
+                at -= wide;
+            }
+        } else if (row.choices) {
+            const float name_y = top + (static_cast<float>(kRowHeight) * s - body_h) * 0.5f;
+            draw_text(surface, right, name_y, ">", scale_body, chosen ? text_r : idle_r, chosen ? text_g : idle_g,
+                      chosen ? text_b : idle_b, alpha, 2);
+            const float name_right = right - 16.0f * s;
+            draw_text(surface, name_right, name_y, row.choices[value], scale_body, idle ? idle_r : text_r, idle ? idle_g : text_g,
+                      idle ? idle_b : text_b, alpha, 2);
+            const float name_left = name_right - text_width(surface, row.choices[value], scale_body);
+            const Look& look = kArrowLooks[value];
+            rect(name_left - 32.0f * s, middle - 7.0f * s, 24.0f * s, 14.0f * s, look.r, look.g, look.b, alpha);
+            draw_text(surface, name_left - 40.0f * s, name_y, "<", scale_body, chosen ? text_r : idle_r, chosen ? text_g : idle_g,
+                      chosen ? text_b : idle_b, alpha, 2);
+        } else {
+            char number[32] = {};
+            std::snprintf(number, sizeof number, "%d%s", value, row.unit ? row.unit : "");
+            draw_text(surface, right, ty, number, scale_body, idle ? idle_r : text_r, idle ? idle_g : text_g, idle ? idle_b : text_b,
+                      alpha, 2);
+            const float start = right - 210.0f * s, end = right - 62.0f * s;
+            const int clamped = std::clamp(value, row.least, row.most);
+            const float share = row.most > row.least ? static_cast<float>(clamped - row.least) / (row.most - row.least) : 0.0f;
+            const float at = start + (end - start) * share;
+            rect(start, middle - 2.0f * s, end - start, 4.0f * s, track_r, track_g, track_b, alpha);
+            rect(start, middle - 2.0f * s, at - start, 4.0f * s, lit_r, lit_g, lit_b, alpha);
+            rect(at - 5.0f * s, middle - 8.0f * s, 10.0f * s, 16.0f * s, idle ? idle_r : text_r, idle ? idle_g : text_g,
+                 idle ? idle_b : text_b, alpha);
+        }
     }
 
-    char key[64] = "Home";
-    if (H && g_open_action && H->actions_ext.format_binding) {
-        const std::size_t n = H->actions_ext.format_binding(H->actions_ext.ctx, g_open_action, reinterpret_cast<uint8_t*>(key),
-                                                            sizeof key - 1);
-        if (n > 0)
-            key[n < sizeof key ? n : sizeof key - 1] = '\0';
-        else
-            std::snprintf(key, sizeof key, "Home");
+    // What the chosen row does, then the keys.
+    const Row& chosen = row_at(tab, chosen_row);
+    const float footer_top = y + h - static_cast<float>(kFooter) * s;
+    const float help_top = footer_top - static_cast<float>(kHelp) * s;
+    rect(x + 4.0f * s, help_top, w - 4.0f * s, 1.0f * s, track_r, track_g, track_b, alpha);
+    char about[256] = {};
+    if (!chosen.setting && preset() < 0)
+        std::snprintf(about, sizeof about, "Now a mix of your own. %s", chosen.help);
+    else
+        std::snprintf(about, sizeof about, "%s", chosen.help);
+    if (chosen.needs && !cfg_bool(cfg.*(chosen.needs), true)) {
+        const char* label = "it";
+        for (const Row& r : kRows)
+            if (r.setting == chosen.needs) {
+                label = r.label;
+                break;
+            }
+        std::snprintf(about, sizeof about, "Does nothing while %s is off.", label);
     }
-    char hint[128] = {};
-    std::snprintf(hint, sizeof hint, "Up/Down move    Left/Right change    %s close", key);
-    draw_text(surface, x + 18.0f * s, y + h - static_cast<float>(kFooter) * s + (static_cast<float>(kFooter) * s - row_h) * 0.5f, hint,
-              scale_row, dim_r, dim_g, dim_b, alpha, 0);
+    char lines[2][192] = {};
+    {
+        const float maxw = w - static_cast<float>(kLeft + kRight) * s;
+        int line = 0;
+        std::string current;
+        const std::string words = about;
+        for (std::size_t pos = 0; pos <= words.size();) {
+            const std::size_t space = words.find(' ', pos);
+            const std::string word = words.substr(pos, space == std::string::npos ? std::string::npos : space - pos);
+            if (!word.empty()) {
+                const std::string trial = current.empty() ? word : current + " " + word;
+                if (!current.empty() && text_width(surface, trial.c_str(), scale_small) > maxw) {
+                    if (line < 2)
+                        std::snprintf(lines[line++], sizeof lines[0], "%s", current.c_str());
+                    current = word;
+                } else {
+                    current = trial;
+                }
+            }
+            if (space == std::string::npos)
+                break;
+            pos = space + 1;
+        }
+        if (line < 2 && !current.empty())
+            std::snprintf(lines[line], sizeof lines[0], "%s", current.c_str());
+    }
+    const float help_y = help_top + 9.0f * s;
+    draw_text(surface, left, help_y, lines[0], scale_small, text_r, text_g, text_b, alpha, 0);
+    if (lines[1][0])
+        draw_text(surface, left, help_y + small_h * 1.15f, lines[1], scale_small, text_r, text_g, text_b, alpha, 0);
+
+    char key_name[64] = "Home";
+    if (H && g_open_action && H->actions_ext.format_binding) {
+        const std::size_t n = H->actions_ext.format_binding(H->actions_ext.ctx, g_open_action, reinterpret_cast<uint8_t*>(key_name),
+                                                            sizeof key_name - 1);
+        if (n > 0)
+            key_name[n < sizeof key_name ? n : sizeof key_name - 1] = '\0';
+        else
+            std::snprintf(key_name, sizeof key_name, "Home");
+    }
+    char hint[160] = {};
+    std::snprintf(hint, sizeof hint, "Up/Down move     Left/Right change     Q E tabs     %s close", key_name);
+    draw_text(surface, left, (footer_top + (y + h - 4.0f * s) - small_h) * 0.5f, hint, scale_small, dim_r, dim_g, dim_b, alpha, 0);
 }
 
 // --- the tick, paused tick and entry ---
@@ -1731,7 +2290,8 @@ void tick(uint64_t at)
 {
     g_script_ticked_ms = at;
     const int64_t began = clock_now();
-    small_bike(); // before on_tick, which plans again when it changes the settings
+    who_drives(); // both before on_tick, which plans again when they change
+    small_bike();
     on_tick();
     minimap();
     const int64_t before_arrows = clock_now();
@@ -1842,6 +2402,14 @@ bool register_settings()
                                          200, 50, 600, 50, nullptr, 0);
     cfg.arrows_pulse = c.register_bool(ctx, utf8("arrows_pulse"), utf8("Arrows pulse"),
                                        utf8("Pulse the arrows in a wave that runs away from you; off leaves them still."), true, nullptr, 0);
+    cfg.arrows_mission = c.register_bool(ctx, utf8("arrows_mission"), utf8("On mission routes"),
+                                         utf8("Arrows along a mission's route too, when you have no waypoint of your own."), true, nullptr, 0);
+    cfg.arrows_mission_colour = c.register_choice(ctx, utf8("arrows_mission_colour"), utf8("Mission arrow colour"),
+                                                  utf8("The arrows' colour on a mission's route."), colours, std::size(colours), 9, nullptr, 0);
+    cfg.turn_signs = c.register_bool(ctx, utf8("turn_signs"), utf8("Floating arrows over turns"),
+                                     utf8("Arrows in the air over the turns ahead."), true, nullptr, 0);
+    cfg.turn_signals = c.register_bool(ctx, utf8("turn_signals"), utf8("Automatic turn signals"),
+                                       utf8("Your vehicle signals by itself before a turn on the route."), true, nullptr, 0);
     if (c.register_button) {
         for (int p = 0; p < kPresetCount; ++p) {
             char key[32] = {}, label[64] = {}, description[96] = {};
@@ -1852,7 +2420,8 @@ bool register_settings()
         }
     }
     return cfg.ignore_one_way && cfg.best_side && cfg.shortest_distance && cfg.avoid_highways && cfg.minimap_zoom
-        && cfg.minimap_zoom_driving && cfg.arrows && cfg.arrows_colour && cfg.arrows_spacing && cfg.arrows_distance && cfg.arrows_pulse;
+        && cfg.minimap_zoom_driving && cfg.arrows && cfg.arrows_colour && cfg.arrows_spacing && cfg.arrows_distance && cfg.arrows_pulse
+        && cfg.arrows_mission && cfg.arrows_mission_colour && cfg.turn_signs && cfg.turn_signals;
 }
 
 bool register_action()
@@ -1889,9 +2458,13 @@ extern "C" __attribute__((visibility("default"))) bool pengvin_mod_entry(const p
 
     logf("x3GPS " X3GPS_VERSION " loaded: waiting for the game");
 
-    if (host->title_image_size != kImageSize) {
-        logf("no 1.0.2.1 title was mapped (image size %x, expected %x): x3GPS does nothing", host->title_image_size, kImageSize);
+    if (!host->title_base || host->title_image_size < kImageSize) {
+        logf("no 1.0.2.1 title was mapped (image size %x, expected at least %x): x3GPS does nothing", host->title_image_size,
+             kImageSize);
     } else {
+        if (host->title_image_size != kImageSize)
+            logf("the title is a converted copy, %x bytes in memory: the code at the entry points is checked as usual",
+                 host->title_image_size);
         const bool route_hook = stage_entry(kStartRouteRva, kStartRouteBytes, sizeof kStartRouteBytes, &start_route_before);
         if (!route_hook) {
             logf("the route start is not the expected code (another build, or already hooked): x3GPS does nothing");
