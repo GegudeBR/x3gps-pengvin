@@ -385,31 +385,31 @@ bool fake_call_win64(uintptr_t func, const uint64_t* args, std::size_t argc, uin
     };
     const uintptr_t base_addr = kTitleBase;
 
-    // Stubs made by make_float_thunk: movd xmm0, r8d; jmp [rip+0]; target.
+    // Stubs made by make_float_thunk: movd xmm1, edx; jmp [rip+0]; target.
     for (std::size_t i = 0; i < g_stub_addrs.size() && i < g_stubs.size(); ++i) {
         if (func != g_stub_addrs[i])
             continue;
-        if (g_stubs[i].size() < 19)
+        if (g_stubs[i].size() < 18)
             return fail(11);
         uintptr_t target = 0;
-        std::memcpy(&target, g_stubs[i].data() + 11, 8);
+        std::memcpy(&target, g_stubs[i].data() + 10, 8);
         if (target == base_addr + kIconNumberRva) {
-            if (argc < 3)
+            if (argc < 2)
                 return fail(11);
             const int slot = static_cast<int>(args[0]);
-            const int part = static_cast<int>(args[1]);
             float size = 0.0f;
-            const uint32_t bits = static_cast<uint32_t>(args[2]);
+            const uint32_t bits = static_cast<uint32_t>(args[1]);
             std::memcpy(&size, &bits, sizeof size);
+            const int part = argc > 2 ? static_cast<int>(args[2]) : 0;
             game.icon_numbers.push_back({slot, size, part});
             return true;
         }
         if (target == base_addr + kIconFadeRva) {
-            if (argc < 3)
+            if (argc < 2)
                 return fail(11);
             const int slot = static_cast<int>(args[0]);
             float strength = 0.0f;
-            const uint32_t bits = static_cast<uint32_t>(args[2]);
+            const uint32_t bits = static_cast<uint32_t>(args[1]);
             std::memcpy(&strength, &bits, sizeof strength);
             game.icon_fades.emplace_back(slot, strength);
             return true;
@@ -805,14 +805,14 @@ void test_entry()
     expect(route && !route->after && frame && !frame->after, "only before callbacks are needed");
     expect(route && route->gate == nullptr && frame && frame->gate == nullptr, "hooks have no gate");
 
-    // The float-argument stubs: movd xmm0, r8d; jmp [rip+0]; target.
+    // The float-argument stubs: movd xmm1, edx; jmp [rip+0]; target.
     expect(g_stubs.size() == 2, "two icon float stubs are allocated");
-    const uint8_t expected_head[11] = {0x66, 0x41, 0x0F, 0x6E, 0xC0, 0xFF, 0x25, 0x00, 0x00, 0x00, 0x00};
+    const uint8_t expected_head[10] = {0x66, 0x0F, 0x6E, 0xCA, 0xFF, 0x25, 0x00, 0x00, 0x00, 0x00};
     for (std::size_t i = 0; i < g_stubs.size() && i < g_stub_addrs.size(); ++i) {
-        expect(g_stubs[i].size() == 19, "stub is 19 bytes");
-        expect(std::memcmp(g_stubs[i].data(), expected_head, sizeof expected_head) == 0, "stub begins movd xmm0,r8d; jmp [rip+0]");
+        expect(g_stubs[i].size() == 18, "stub is 18 bytes");
+        expect(std::memcmp(g_stubs[i].data(), expected_head, sizeof expected_head) == 0, "stub begins movd xmm1,edx; jmp [rip+0]");
         uintptr_t target = 0;
-        std::memcpy(&target, g_stubs[i].data() + 11, 8);
+        std::memcpy(&target, g_stubs[i].data() + 10, 8);
         expect(target == host.title_base + kIconNumberRva || target == host.title_base + kIconFadeRva, "stub jumps to an icon function");
     }
 
@@ -1310,7 +1310,7 @@ void test_arrows_line_and_icons()
     expect(game.icon_states.size() == 1 && game.icon_states[0].second == kStateShown, "the icon state is Shown");
     expect(game.icon_numbers.size() == 1 && game.icon_numbers[0].slot == a.slot && near_to(game.icon_numbers[0].size, 2.0f) &&
                game.icon_numbers[0].part == 0,
-           "the icon number call carries the size in the float register and part 0 in edx");
+           "the icon number call carries the size in the second argument (xmm1) and part 0 in r8");
     expect(g_arrows_out == 1, "one arrow is out");
     uint64_t slot_ptr = 0;
     fake_read(icon_slot(a.slot), reinterpret_cast<uint8_t*>(&slot_ptr), 8);

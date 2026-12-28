@@ -25,7 +25,7 @@
 #include <string>
 
 #ifndef X3GPS_VERSION
-#define X3GPS_VERSION "0.4.0"
+#define X3GPS_VERSION "0.4.1"
 #endif
 
 namespace {
@@ -1316,7 +1316,8 @@ bool make(Arrow& a, IconDesc& d, float size)
     const IconStates list{1, 1, &state, 0};
     if (!icon_call(base() + kIconStateRva, {static_cast<uint64_t>(static_cast<uint32_t>(slot)), reinterpret_cast<uint64_t>(&list)}))
         return false;
-    if (!g_thunk_number || !icon_call(g_thunk_number, {static_cast<uint64_t>(static_cast<uint32_t>(slot)), 0, std::bit_cast<uint32_t>(size)}))
+    if (!g_thunk_number || !icon_call(g_thunk_number, {static_cast<uint64_t>(static_cast<uint32_t>(slot)),
+                                                       std::bit_cast<uint32_t>(size), 0}))
         return false;
     a.slot = slot;
     a.at[0] = d.at[0], a.at[1] = d.at[1], a.at[2] = d.at[2];
@@ -1786,7 +1787,8 @@ void arrows_step()
         for (const Arrow& a : g_arrows)
             if (g_set.pulse && a.slot >= 0 && a.shown && a.phase == step % 10 && ours(a)) {
                 icon_call(base() + kIconStateRva, {static_cast<uint64_t>(static_cast<uint32_t>(a.slot)), reinterpret_cast<uint64_t>(&list)});
-                icon_call(g_thunk_number, {static_cast<uint64_t>(static_cast<uint32_t>(a.slot)), 0, std::bit_cast<uint32_t>(kArrowSize)});
+                icon_call(g_thunk_number, {static_cast<uint64_t>(static_cast<uint32_t>(a.slot)),
+                                           std::bit_cast<uint32_t>(kArrowSize), 0});
             }
     }
     // Strength: all of them fade together when they go or come, and each fades as the car reaches it.
@@ -1801,7 +1803,7 @@ void arrows_step()
         if (want == a.shown)
             return;
         if (ours(a) && g_thunk_fade)
-            icon_call(g_thunk_fade, {static_cast<uint64_t>(static_cast<uint32_t>(a.slot)), 0,
+            icon_call(g_thunk_fade, {static_cast<uint64_t>(static_cast<uint32_t>(a.slot)),
                                      std::bit_cast<uint32_t>(static_cast<float>(want) / kFull)});
         a.shown = static_cast<uint8_t>(want);
     };
@@ -2345,17 +2347,19 @@ void on_shutdown_cb(uintptr_t)
     g_menu_open = false;
 }
 
-// The Win64 stubs for the two icon functions taking a float (Win64 ABI puts the
-// first floating argument in xmm0 and integer arguments in rcx, rdx, ...):
-//   movd xmm0, r8d        ; the float bits, which call_win64 passes in r8
+// The Win64 stubs for the two icon functions taking a float. On Win64 a float in
+// the second argument goes in xmm1 (the integer argument slots are unaffected by it),
+// and call_win64 passes only integer registers; so the stub takes the float bits in
+// edx and moves them to xmm1 before tail-jumping to the title's function:
+//   movd xmm1, edx        ; the float bits (second call argument, edx)
 //   jmp [rip+0]; target   ; tail jump to the title function
-// Called with {slot, part/0, float_bits}: rcx = slot, rdx = part, r8 = bits.
+// Called with {slot, float_bits[, 0]}: rcx = slot, rdx = bits, r8 = 0 (part).
 uintptr_t make_float_thunk(uintptr_t target)
 {
     if (!H || !target)
         return 0;
-    uint8_t code[19] = {0x66, 0x41, 0x0F, 0x6E, 0xC0, 0xFF, 0x25, 0x00, 0x00, 0x00, 0x00};
-    std::memcpy(code + 11, &target, 8);
+    uint8_t code[18] = {0x66, 0x0F, 0x6E, 0xCA, 0xFF, 0x25, 0x00, 0x00, 0x00, 0x00};
+    std::memcpy(code + 10, &target, 8);
     return H->hooks.alloc_near_stub ? H->hooks.alloc_near_stub(code, sizeof code) : 0;
 }
 

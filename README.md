@@ -34,8 +34,8 @@ to Alexr03 for the original mod and its GPS/arrow research.
    You can also open the **Mods** tab in `pengvin gui` to see the folder it uses.
 4. Enable **x3GPS** in the Launcher's **Mods** tab and start the game.
 5. Check `<mods>/.pengvin/logs/x3gps.log`. On 1.0.2.1 it begins
-   `x3GPS 0.4.0 loaded: waiting for the game` then
-   `x3GPS 0.4.0: improving waypoint routes`.
+   `x3GPS 0.4.1 loaded: waiting for the game` then
+   `x3GPS 0.4.1: improving waypoint routes`.
    If the log says `the route start is not the expected code`, another build or mod is
    in the way and x3GPS stays idle.
 
@@ -98,7 +98,7 @@ Manual build:
 
 ```sh
 g++ -shared -fPIC -O2 -std=c++20 -Wall -Wextra -Werror -fvisibility=hidden \
-    -DX3GPS_VERSION='"0.4.0"' -I include \
+    -DX3GPS_VERSION='"0.4.1"' -I include \
     -o dist/x3gps.so src/x3gps.cpp -pthread
 ```
 
@@ -157,9 +157,13 @@ glue is new:
 - **Natives and title functions.** All native handlers keep the title's call context
   (`args`, `returns`, count/reserved) in `rcx`, so they are called with
   `host->memory.call_win64(base + rva, {&frame}, 1, ...)`. The two title functions that
-  take a float (`icon number` and `icon fade`) cannot receive an XMM argument through
-  `call_win64`; two tiny Win64 stubs made with `host->hooks.alloc_near_stub` do
-  `movd xmm0, r8d; jmp [rip+0]; target` and receive `{slot, part/0, float_bits}`.
+  take a float (`icon number` `(slot, size, part)` and `icon fade` `(slot, strength)`)
+  cannot receive an XMM argument through `call_win64`; Win64 puts a float in the second
+  argument in `xmm1`, so two tiny 18-byte stubs made with
+  `host->hooks.alloc_near_stub` do `movd xmm1, edx; jmp [rip+0]; target` and receive
+  `{slot, float_bits[, 0]}` (float bits in `edx`, part in `r8`). That was verified in
+  the 1.0.2.1 code: both icon functions read their float from `xmm1` and the number
+  function reads its part from `r8d` (`0x39F9E60`, `0x39FA040`).
   `start_route`'s inner part, the natives lock enter/leave, and the icon
   create/state/remove functions are called the same way, all fault-guarded by
   `call_win64`.
@@ -191,7 +195,7 @@ builds `src/x3gps.cpp` into a test binary with `-Wall -Wextra -Werror` and runs
 game files. 218 checks cover:
 
 - entry refusal for bad ABI/size, callback installation, both staged hooks with their
-  exact expected bytes, the two 19-byte float stubs, settings and action registration
+  exact expected bytes, the two 18-byte float stubs, settings and action registration
   with defaults/ranges/choices, and converted-title detection;
 - the route hook: rule bits (one-way, distance, highway kinds), preserving the game's
   own rules per pin, ignoring slot 3, redirecting a re-request for an answered pin, and
@@ -207,7 +211,7 @@ game files. 218 checks cover:
   reading from the waypoint and mission slots, turn directions, floating sign placement,
   turn-signal choice, indicator calls/off/change/fault, chevron
   `lay()`/`ours()`/`take()` with slot validation, the icon-number float hand-off (float
-  bits in `r8`, part in `edx`), and the chevron colour walk/set/restore;
+  bits in `edx` -> `xmm1`, part in `r8`), and the chevron colour walk/set/restore;
 - the overlay menu tabs, rows, presets, switches, choices, sliders, help lines, key
   handling and drawing; settings-bit and small-bike logic.
 
@@ -216,7 +220,9 @@ Validation against real data (not in tests):
 - Validation against the real 1.0.2.1 executable (read-only): image size `0xB06D000`,
   timestamp `0x6AF783D4`; `start_route` bytes hash `0x08a8aa05626137bb`;
   frame-function bytes hash `0x8f010f00e3b4ee83`; all five icon signatures; and all 26
-  native handler RVAs match PengVIn 0.3.1's `native_catalog.rs`.
+  native handler RVAs match PengVIn 0.3.1's `native_catalog.rs`. The two icon float
+  entry points (`0x39F9E60`, `0x39FA040`) were disassembled in the 1.0.2.1 executable:
+  both read their float from `xmm1`, and the number function reads its part from `r8d`.
 - `scripts/test.sh` is clean under ASan/UBSan as well; builds warning-free with GCC and
   Clang and exports only `pengvin_mod_entry`.
 - Loaded in PengVIn 0.3.1 on the real 1.0.2.1 files (45 s smoke run of the 0.3.2
@@ -241,14 +247,15 @@ Validation against real data (not in tests):
 - The x3GPS research switches (`test_pin`, `test_kinds`) and x3Console integration are
   Windows-only and not ported.
 - The menu shows the version from `mod.toml` at build time (`-DX3GPS_VERSION`),
-  defaulting to `0.4.0`.
+  defaulting to `0.4.1`.
 - In-game verification: the 0.3.2 smoke load is described under Tests; the 0.4.0 build
   and a full gameplay session (route planning, arrows, turn arrows/signals, menu input)
   have not been exercised live in PengVIn yet.
 
 ## Tracking the upstream mod
 
-This repository targets upstream **x3GPS 0.4.0** (MIT). The upstream Windows
+This repository targets upstream **x3GPS 0.4.0** (MIT); this port is 0.4.1 (fixes the
+icon float-argument stub so route arrows get their size and fade). The upstream Windows
 sources are not copied in here; when Alexr03 publishes a new x3GPS release, the port's
 `src/x3gps.cpp` must be compared against the new `src/x3gps.cpp` / `src/arrows.inc` /
 `src/menu.cpp`, the version in `mod.toml` bumped, and the RVAs/byte checks/native
