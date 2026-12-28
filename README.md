@@ -34,8 +34,8 @@ to Alexr03 for the original mod and its GPS/arrow research.
    You can also open the **Mods** tab in `pengvin gui` to see the folder it uses.
 4. Enable **x3GPS** in the Launcher's **Mods** tab and start the game.
 5. Check `<mods>/.pengvin/logs/x3gps.log`. On 1.0.2.1 it begins
-   `x3GPS 0.4.1 loaded: waiting for the game` then
-   `x3GPS 0.4.1: improving waypoint routes`.
+   `x3GPS 0.4.0.1 loaded: waiting for the game` then
+   `x3GPS 0.4.0.1: improving waypoint routes`.
    If the log says `the route start is not the expected code`, another build or mod is
    in the way and x3GPS stays idle.
 
@@ -98,7 +98,7 @@ Manual build:
 
 ```sh
 g++ -shared -fPIC -O2 -std=c++20 -Wall -Wextra -Werror -fvisibility=hidden \
-    -DX3GPS_VERSION='"0.4.1"' -I include \
+    -DX3GPS_VERSION='"0.4.0.1"' -I include \
     -o dist/x3gps.so src/x3gps.cpp -pthread
 ```
 
@@ -247,14 +247,14 @@ Validation against real data (not in tests):
 - The x3GPS research switches (`test_pin`, `test_kinds`) and x3Console integration are
   Windows-only and not ported.
 - The menu shows the version from `mod.toml` at build time (`-DX3GPS_VERSION`),
-  defaulting to `0.4.1`.
+  defaulting to `0.4.0.1`.
 - In-game verification: the 0.3.2 smoke load is described under Tests; the 0.4.0 build
   and a full gameplay session (route planning, arrows, turn arrows/signals, menu input)
   have not been exercised live in PengVIn yet.
 
 ## Tracking the upstream mod
 
-This repository targets upstream **x3GPS 0.4.0** (MIT); this port is 0.4.1 (fixes the
+This repository targets upstream **x3GPS 0.4.0** (MIT); this port is 0.4.0.1 (fixes the
 icon float-argument stub so route arrows get their size and fade). The upstream Windows
 sources are not copied in here; when Alexr03 publishes a new x3GPS release, the port's
 `src/x3gps.cpp` must be compared against the new `src/x3gps.cpp` / `src/arrows.inc` /

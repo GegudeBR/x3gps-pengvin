@@ -25,7 +25,7 @@
 #include <string>
 
 #ifndef X3GPS_VERSION
-#define X3GPS_VERSION "0.4.1"
+#define X3GPS_VERSION "0.4.0.1"
 #endif
 
 namespace {

@@ -28,4 +28,4 @@ jobs:
         run: |
           gh release create "$GITHUB_REF_NAME" "x3gps-pengvin-${GITHUB_REF_NAME}.zip" \
             --title "x3GPS for PengVIn $GITHUB_REF_NAME" \
-            --notes "PengVIn mod package for x3GPS $GITHUB_REF_NAME (native Linux port of [x3GPS](https://github.com/Alexr03/x3GPS) 0.3.2). Unzip and copy the \`x3gps\` folder into PengVIn's mods folder, then enable it in the Mods tab."
+            --notes "PengVIn mod package for x3GPS $GITHUB_REF_NAME (native Linux port of [x3GPS](https://github.com/Alexr03/x3GPS) 0.4.0). Unzip and copy the \`x3gps\` folder into PengVIn's mods folder, then enable it in the Mods tab."",
