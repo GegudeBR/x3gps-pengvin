@@ -230,10 +230,13 @@ Validation against real data (not in tests):
   routes`, `arrows: on, 5 m apart as far as 200 m`, and `stopped` on exit. That means
   PengVIn's boot byte check accepted both staged entry hooks, both Win64 float stubs
   were allocated, the script-thread tick ran, and the live icon-code signature check
-  passed. The 0.4.0 port's new features (turn arrows, turn signals, mission routes,
-  tabbed menu) are covered by the unit tests; the 0.4.0 build has not been re-run in a
-  live session yet. A full drive with a waypoint (route rewrite, arrows, minimap zoom,
-  menu input) was not exercised in that short run either.
+  passed.
+- Live-verified in PengVIn 0.3.1 on the real 1.0.2.1 files (0.4.0.1): route planning,
+  road arrows (40 out in a driving session, confirmed visible), floating turn arrows,
+  automatic turn signals, and settings changes from the menu all ran without faults.
+  The 0.4.0.1 fix was found from a live session where floating signs and signals worked
+  but road arrows did not: the Win64 float-argument stub put size/strength in `xmm0`
+  instead of `xmm1` (see Natives and title functions).
 
 ## Known limitations
 
@@ -248,9 +251,9 @@ Validation against real data (not in tests):
   Windows-only and not ported.
 - The menu shows the version from `mod.toml` at build time (`-DX3GPS_VERSION`),
   defaulting to `0.4.0.1`.
-- In-game verification: the 0.3.2 smoke load is described under Tests; the 0.4.0 build
-  and a full gameplay session (route planning, arrows, turn arrows/signals, menu input)
-  have not been exercised live in PengVIn yet.
+- In-game verification: live sessions are described under Tests (0.4.0.1 confirms road
+  arrows, turn arrows and turn signals). Mission-route arrows and the RydeMe/passenger
+  path have unit checks but were not driven through in a live session.
 
 ## Tracking the upstream mod
 
