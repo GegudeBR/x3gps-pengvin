@@ -32,7 +32,6 @@ const char* const kClicks[] = {"Off", "Every click", "With T held"};
 const char* const kLooks[] = {"Arrows", "Line"};
 const char* const kShows[] = {"All", "Fewer", "Near turns"};
 const char* const kVoiceNames[] = {"Off", "Calm", "Dry", "Vice"};
-constexpr int kPlaceKindCount = 19;
 const char* const kPlaceNames[kPlaceKindCount] = {
     "Gun store", "Gas station", "Garage", "Car workshop", "Pay 'n' Spray", "Car wash", "Food", "Convenience store",
     "Liquor store", "Bar", "Clothes and shoes", "Hairdresser", "Tattoo parlor", "Pawn shop", "Jewelry store",
@@ -49,25 +48,7 @@ constexpr Look kArrowLooks[] = {{168 / 255.f, 84 / 255.f, 243 / 255.f},  {240 / 
                                 {114 / 255.f, 204 / 255.f, 114 / 255.f}, {255 / 255.f, 60 / 255.f, 170 / 255.f}};
 static_assert(std::size(kArrowLooks) == std::size(kArrowColourNames));
 
-// Stops/police planning needs upstream route.inc and stops.inc; not ported yet.
-constexpr int kStopsOn = 0, kStopsNoClicks = 1, kStopsOff = 2;
-std::atomic<int> g_stops_state{kStopsOff};
-enum { kAutoOff = 0, kAutoOn = 1, kAutoNoCar = 2, kAutoNoRoute = 3, kAutoNotHere = 4 };
-enum class Do { Nothing, Clear, Order, Nearest, Along, Drive };
-std::atomic<Do> g_do{Do::Nothing};
-std::atomic<int> g_auto_said{kAutoOff};
-
-void x3gps_do(Do what)
-{
-    if (what == Do::Drive) {
-        g_do = Do::Drive;
-        return;
-    }
-    logf("stops: this build does not port multi-stop routes or the place finder yet");
-}
-
-int x3gps_find_metres() { return -1; }
-int x3gps_auto();
+enum { kAutoOff2 = 0, kAutoOn2 = 1 };
 
 // The menu's options: a new one is a line here. With `choices` the value is one of those names,
 // without and `most` 1 it is a switch, else a number. `needs` is the switch without which the row
@@ -287,14 +268,15 @@ bool needs_on(const Row& row)
 
 bool row_idle(const Row& row)
 {
-    return (row.needs && !needs_on(row)) || (row.arrows_only && cfg_choice(cfg.arrows_look, 0) == 1)
-        || row.setting == &ConfigIds::avoid_police;
+    return (row.needs && !needs_on(row)) || (row.arrows_only && cfg_choice(cfg.arrows_look, 0) == 1);
 }
 
 const char* row_help(const Row& row)
 {
-    if (row.tab == 1 || row.setting == &ConfigIds::stops || row.setting == &ConfigIds::avoid_police)
-        return "Does not work here: this PengVIn build does not port multi-stop routes or police avoidance yet.";
+    const bool stops_tab = row.tab == 1, clicks = row.choices == kClicks;
+    if ((stops_tab && (x3gps_stops() == kStopsOff || (clicks && x3gps_stops() == kStopsNoClicks)))
+        || (row.setting == &ConfigIds::avoid_police && !g_route_works))
+        return "Does not work here: something else has changed this part of the game. x3gps.log says what.";
     if (row.act == Do::Drive) {
         switch (x3gps_auto()) {
         case kAutoOn: return "On. Steer or hold the brake to take over.";
@@ -306,7 +288,7 @@ const char* row_help(const Row& row)
     }
     if (row.setting == &ConfigIds::find_kind) {
         const int metres = x3gps_find_metres();
-        if (metres == -2)
+        if (metres == kFindNone)
             return "You have not discovered one yet. Only places on your map are found.";
         if (metres < 0)
             return "What the two options below look for, among the places on your map.";

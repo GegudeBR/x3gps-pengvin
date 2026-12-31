@@ -3,11 +3,12 @@
 Native Linux port of the Windows mod [x3GPS](https://github.com/Alexr03/x3GPS) 0.5.0
 by Alexr03, packaged as a PengVIn mod: `x3gps.so`, PengVIn mod ABI v1.6. It makes the
 map's GPS take a sensible way to your waypoint
-(wrong-way roads, best side of the pin, shortest distance, avoid highways), lays the
-route on the road as arrows or a solid line (and a mission's), floats arrows over the
-turns ahead, works your turn signals before each turn, calls the turns with a spoken
-voice, offers auto drive (with the normal camera), and sets the minimap's zoom, place,
-size and north lock. No game file is opened for writing.
+(wrong-way roads, best side of the pin, shortest distance, avoid highways, round the
+police), adds stops to the route by clicking the map or finding the nearest place of a
+kind, lays the route on the road as arrows or a solid line (and a mission's), floats
+arrows over the turns ahead, works your turn signals before each turn, calls the turns
+with a spoken voice, offers auto drive (with the normal camera), and sets the minimap's
+zoom, place, size and north lock. No game file is opened for writing.
 
 This is an independent, community-maintained repository for the Linux/PengVIn port,
 kept separate from the upstream Windows mod so the two can be maintained and licensed
@@ -67,9 +68,9 @@ are the same as the Windows menu:
 | `arrows_mission_colour` | Race pink | The arrows' colour on a mission's route (same names as `arrows_colour`). |
 | `turn_signs` | on | Float bigger arrows over the turns ahead (works with `arrows` off too). |
 | `turn_signals` | on | Your vehicle signals by itself before a turn on the route. |
-| `avoid_police` | on | *Disabled in this build* (police avoidance needs upstream `route.inc`, not ported yet). |
-| `stops` | With T held | *Stops tab disabled in this build* (multi-stop routes need upstream `route.inc`/`stops.inc`, not ported yet). |
-| `find_kind` | Gun store | Place to find for the Stops tab (disabled with it). |
+| `avoid_police` | on | Route round red wanted areas and the police search circle. |
+| `stops` | Every click | Clicks on the map add stops: `Off`, `Every click`, `With T held`. |
+| `find_kind` | Gun store | Place to find in the Stops tab (19 kinds, same order as the menu). |
 | `arrows_look` | Arrows | `Arrows` (separate chevrons) or `Line` (one solid line on the road). |
 | `arrows_opacity` | 100 | Arrows and line strength, 10–100%. |
 | `arrows_size` | 100 | Road arrow size, 50–200%. |
@@ -96,13 +97,12 @@ option (and why an option is greyed out) and a footer with the keys. While open,
 the arrow/enter/Q/E/escape keys from the game; other keys still reach the game as on
 Windows.
 
-**Not ported from 0.5.0:** multi-stop routes, map clicks/stops, the place finder,
-police avoidance and the route-planner changes that need upstream `route.inc`/`stops.inc`.
-Those rows are disabled with an explanation in the menu and log. Auto drive, the
-road-arrow **Line** look, arrow style/show settings, spoken directions, minimap moving /
-resizing / north lock and the icon-copy crash fix are ported. Also not ported: the
-x3Console `gps` command and Mods-menu button (x3Console is a Windows DLL; use the PengVIn
-settings page) and the research-only `test_pin` / `test_kinds` switches in `x3gps.ini`.
+**x3Console is not ported:** x3Console is a separate Windows console DLL/mod that does
+not exist in PengVIn, so there is no command surface for `gps clear`, `gps order`,
+`gps nearest food`, `gps along gas`, `gps drive` or `gps style`. Everything they do is
+available in this mod's own menu (Stops tab, Auto drive, Arrow style) and PengVIn's
+settings page. The Windows-only research switches (`test_pin`, `test_kinds`) are also
+not ported.
 
 ## Build from source
 
@@ -150,6 +150,7 @@ with the same messages as `x3gps.log` on Windows.
 | --- | --- |
 | `src/x3gps.cpp` | the PengVIn mod (`x3gps.so`) |
 | `src/{menu_defs,drive,talk,line,voice,minimap}.inc`, `src/voice.hpp` | 0.5.0 modules included in `x3gps.cpp` |
+| `src/{route,stops,heat}.inc`, `src/vendor/gps-tools/{router,along}.h` | route search past stops/round police, map stops & finder, GPS-Tools by Broekmans (MIT) |
 | `assets/*.voice` | spoken-direction clips (24 kHz IMA ADPCM, upstream x3GPS assets) |
 | `include/pengvin_mod.h` | vendored PengVIn 0.3.1 mod ABI header |
 | `tests/test_x3gps.cpp` | fake-host unit tests |
@@ -195,6 +196,18 @@ glue is new:
   plays them through PengVIn's `audio.clip_play_pcm` (24 kHz mono, menu previews included).
   `src/line.inc` is upstream's strip maker/`RoadMarker` code, guarded through
   `win_call` and the close-markers hook.
+- **Stops, finder and police avoidance.** `src/route.inc` ports the GPS-Tools-based
+  search past stops and round wanted/search areas, using `host->hooks.stage_entry` for
+  the route search (after-callback plans our route) and hand-over, `stage_call` for the
+  seed-filter, road-points and map-clear call sites, and near-stub `stage_patch` jumps
+  for the two inline cut patches plus the Win64 `cut_end`. `src/stops.inc` maps the
+  game's icon pool, waypoint and map cursor through guarded reads/writes, uses PengVIn
+  input (`input.window_focused`, `is_key_down`, `input_more.mouse_buttons`,
+  `pointer_pos`) for map clicks and holds, and hooks map update through
+  `stage_entry` before/after. `src/heat.inc` only reads the game's wanted/search data
+  under its lock (no patches). All title calls go through `call_win64`; the one
+  float-returning call (`cut_end`'s beside test) calls the verified function directly
+  with an `ms_abi` prototype.
 - **Natives and title functions.** All native handlers keep the title's call context
   (`args`, `returns`, count/reserved) in `rcx`, so they are called with
   `host->memory.call_win64(base + rva, {&frame}, 1, ...)`. The two title functions that
@@ -233,7 +246,7 @@ scripts/test.sh
 
 builds `src/x3gps.cpp` into a test binary with `-Wall -Wextra -Werror` and runs
 `tests/test_x3gps.cpp`: a fake PengVIn host, fake title memory and fake Win64 calls, no
-game files. 254 checks cover:
+game files. 284 checks cover:
 
 - entry refusal for bad ABI/size, callback installation, all six staged hooks with their
   exact expected bytes, the two 18-byte float stubs, settings and action registration
@@ -255,12 +268,16 @@ game files. 254 checks cover:
   bits in `edx` -> `xmm1`, part in `r8`), and the chevron colour walk/set/restore;
 - the overlay menu tabs, rows, presets, switches, choices, sliders, help lines, key
   handling and drawing; settings-bit and small-bike logic;
-- 0.5.0: six staged entry hooks (including icon-copy, close-markers and both minimap
-  hooks), 30 settings plus preset/style buttons, the six tabs and 37 rows, style presets,
-  action rows and disabled Stops help; turn detection from the route's bend shape; voice
-  asset loading/ADPCM decoding/`clip_play_pcm` hand-off and shutdown; auto drive
-  switching on/off, takeover, route-done and cutscene cases through fake natives; minimap
-  placement math and north heading lock/unlock.
+- 0.5.0: nine staged entry hooks (icon-copy, close-markers, both minimap hooks, route
+  search, route hand-over, map update) and the seed, road-points and map-clear call hooks;
+  30 settings plus preset/style buttons, the six tabs and 37 rows, style presets, action
+  rows; turn detection from the route's bend shape; voice asset loading/ADPCM decoding/
+  `clip_play_pcm` hand-off and shutdown; auto drive switching on/off, takeover, route-done
+  and cutscene cases through fake natives; minimap placement math and north heading
+  lock/unlock; route trip identity (`note_task`/`own_request`/`gps_request`) and slot
+  scripting checks; Stops: game-icon stops, making pins through the title's icon maker,
+  ring styles, place finder by kind and nearest, map-click removal, Clear route, stop
+  mode settings, `replan_wanted` and police avoidance switch.
 
 Validation against real data (not in tests):
 
@@ -276,7 +293,11 @@ Validation against real data (not in tests):
   minimap update `0xB83EC0` = `56 48 83 EC 20 48 89 CE`, region laid out `0x76C1B0` =
   `56 48 83 EC 50`, icon copy `0x22B040` starts `41 57 41 56 41 54`, close markers
   `0xB16980` starts `41 56 56 57 53`, show marker `0x39FF910` matches upstream's
-  28-byte signature.
+  28-byte signature. All route/stops/heat signatures were also checked read-only in
+  1.0.2.1: search `0x531C4A0`, seed `0x5D8060`, search filter `0x531D860`, hand-over
+  `0x2948150`, loop/end-cut patches `0x29481C8`/`0x2948AC8`, road points `0x1435C69` /
+  `0x35E8490`, map update `0x2325160` / clear call `0x232547F`, the seven map-icon
+  functions, and all wanted-area / search-circle data signatures.
 - Loaded in PengVIn 0.3.1 on the real 1.0.2.1 files (45 s smoke run of the 0.3.2
   port): `x3gps.log` showed `loaded: waiting for the game`, `improving waypoint
   routes`, `arrows: on, 5 m apart as far as 200 m`, and `stopped` on exit. That means
@@ -300,19 +321,26 @@ Validation against real data (not in tests):
   future PengVIn build moves native handlers, the RVAs here would need updating with a
   new game build anyway.
 - The x3GPS research switches (`test_pin`, `test_kinds`) and x3Console integration are
-  Windows-only and not ported.
+  Windows-only and not ported (the menu replaces x3Console's commands).
 - The menu shows the version from `mod.toml` at build time (`-DX3GPS_VERSION`),
   defaulting to `0.5.0`.
 - **0.5.0 is not live-verified yet.** Only unit tests and read-only title byte checks
   have been run for it; the 0.4.0.1 live results remain the last in-game confirmation.
-  In particular the new road-line `RoadMarker` hook, minimap moving/resizing, spoken
-  directions, auto drive and the icon-copy lock need a live session after the release/install.
-- 0.5.0's Stops tab (multi-stop routes, map clicks, place finder) and police avoidance
-  are **not ported**; their rows are greyed out and explain why. The routing presets
-  still set the three routing switches this port supports (wrong-way, best side,
-  shortest distance); upstream's new planner features in `route.inc` are not included.
-- 0.4.0.1 live checks: road arrows, turn arrows and turn signals appeared; mission-route
-  arrows and the RydeMe/passenger path have unit checks only.
+  In particular the new route/stops hooks, road-line `RoadMarker` hook, minimap
+  moving/resizing, spoken directions, auto drive and the icon-copy lock need a live
+  session after this build is run.
+- The Stops tab, place finder and police avoidance depend on the title's own icon,
+  map, route-graph and wanted-record code; if another mod has changed that code the
+  mod disables only those parts and says so in `x3gps.log` (`route:`, `stops:`,
+  `police:`), leaving the rest working.
+- x3Console commands (`gps clear`, `gps order`, `gps nearest food`, `gps along gas`,
+  `gps drive`, `gps style`) are **not available**: x3Console is a separate Windows
+  console DLL and PengVIn has no such console. Use the mod menu's Stops tab/Auto drive
+  and Arrow style rows instead.
+- 0.4.0.1 live checks: road arrows, turn arrows and turn signals appeared; 0.5.0's
+  existing pieces (voice, auto drive, line, style, minimap) were reported working by
+  the user on the first 0.5.0 install; mission-route arrows and the RydeMe/passenger
+  path have unit checks only.
 
 ## Tracking the upstream mod
 

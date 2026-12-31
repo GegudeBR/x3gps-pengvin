@@ -1,5 +1,4 @@
 // Auto drive with the normal camera (port of upstream drive.inc).
-constexpr uint32_t kMissionRva = 0x9E40E38;
 constexpr uint32_t n_auto_camera = 0x04507C30, n_auto_clear = 0x044FD5B0, n_auto_disabled = 0x04507BD0,
                    n_auto_drives = 0x04503260, n_pressed = 0x04BCF600, n_cutscene = 0x04BF56C0;
 constexpr uint32_t kBrakes[] = {joaat("input_veh_brake"), joaat("input_veh_car_brake")};
@@ -8,6 +7,7 @@ constexpr uint32_t kHands[] = {joaat("input_veh_handbrake"), joaat("input_veh_ca
 constexpr uint64_t kDriveStartMs = 6000, kDriveLostMs = 4000, kDriveHandsMs = 1000, kDriveBrakeMs = 700, kDriveRouteMs = 1500;
 
 std::atomic<bool> g_auto{false};
+std::atomic<int> g_auto_said{kAutoOff};
 bool g_auto_dead = false, g_auto_began = false;
 uint64_t g_auto_at = 0, g_auto_idle = 0, g_auto_brake = 0, g_auto_route = 0;
 

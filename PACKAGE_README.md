@@ -20,6 +20,10 @@ No game file is modified: the changes are applied in memory.
 - **Allow wrong-way roads**, **route to the better side of the pin**, **shortest
   distance** and **avoid highways** (never / bikes and scooters / always).
 - **Presets**: Default, Smart (a fresh install), Shortest, Legal.
+- **Stops**: click the map to add a stop (up to eight), click a stop to remove it, hold
+  the mouse button to put it where it fits best; Stops tab: sort into the shortest order,
+  clear the route, and find the nearest shop of a kind or add one on the way.
+- **Avoid the police**: routes go round red wanted areas and the police search circle.
 - **Route arrows on the road**: on/off, colour, spacing, distance, pulse; also along
   a mission's route when you have no waypoint. **Look** chooses separate arrows or one
   solid line; **Style** sets opacity, size, far fade and show (all / fewer / near turns).
@@ -30,9 +34,6 @@ No game file is modified: the changes are applied in memory.
   brake/handbrake/exit to take over.
 - **Minimap zoom** on foot and while driving (30–300%), plus **move right/up**, **size**
   (50–200%) and **keep north up**.
-
-Not ported in this 0.5.0 build: the **Stops** tab (multi-stop routes/map clicks/place
-finder) and **Avoid the police**; their rows are disabled in the menu and the log says so.
 
 Change a setting and the route to the current pin is planned again within half a
 second, on the pause map too.
@@ -58,7 +59,9 @@ A recording of the game alone does not show the menu panel.
   are in a vehicle, and leaves the route to the game while you are a passenger (taxi,
   RydeMe).
 - Another GPS/route mod may conflict; the log names refused hooks.
-- The Stops tab and police avoidance are disabled in this build (not ported from 0.5.0).
+- x3Console commands (`gps clear`, `gps order`, `gps nearest food`, `gps along gas`,
+  `gps drive`, `gps style`) are not available: x3Console is a separate Windows console
+  DLL that PengVIn does not have. Use the Stops tab and the menu's action rows instead.
 - Spoken directions need the bundled `assets/*.voice` files and PengVIn's audio API.
 - Log: `<mods>/.pengvin/logs/x3gps.log`.
 

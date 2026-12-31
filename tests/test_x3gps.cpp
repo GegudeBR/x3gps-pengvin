@@ -277,6 +277,21 @@ bool fake_stage_entry(uintptr_t, uintptr_t addr, const uint8_t* expected, std::s
     g_staged.push_back(e);
     return true;
 }
+struct StagedCall {
+    uintptr_t site = 0, target = 0;
+    pengvin_hook_callback_fn before = nullptr, after = nullptr;
+};
+std::vector<StagedCall> g_staged_calls;
+bool fake_stage_call(uintptr_t, uintptr_t site, uintptr_t target, pengvin_hook_callback_fn before,
+                     pengvin_hook_callback_fn after, uintptr_t, const uint64_t*, bool)
+{
+    g_staged_calls.push_back({site, target, before, after});
+    return true;
+}
+bool fake_stage_patch(uintptr_t, uintptr_t, const uint8_t*, const uint8_t*, size_t)
+{
+    return true;
+}
 std::vector<std::vector<uint8_t>> g_stubs;
 std::vector<uintptr_t> g_stub_addrs;
 uintptr_t fake_alloc_near_stub(const uint8_t* code, std::size_t len)
@@ -382,6 +397,10 @@ bool fake_clip_play_pcm(uintptr_t, uint32_t, uint32_t rate, uint16_t channels, c
 }
 bool fake_clip_is_playing(uintptr_t, uint32_t) { return g_audio.playing; }
 void fake_clip_stop(uintptr_t, uint32_t) { g_audio.playing = false; ++g_audio.stops; }
+struct StyleCall { uintptr_t rva; uintptr_t icon; uint32_t what; };
+std::vector<StyleCall> g_style_calls;
+int g_clear_wp_calls = 0, g_set_wp_calls = 0, g_make_icon_next = 1;
+std::vector<uint8_t> g_place_alloc(0x100);
 
 struct StartCall {
     int slot = 0;
@@ -492,6 +511,56 @@ bool fake_call_win64(uintptr_t func, const uint64_t* args, std::size_t argc, uin
         return true;
     }
 
+    if (func == base_addr + kClearWaypointRva) { ++g_clear_wp_calls; return true; }
+    if (func == base_addr + kSetWaypointRva) { ++g_set_wp_calls; return true; }
+    if (func == base_addr + kAddStyleRva || func == base_addr + kPaintIconRva || func == base_addr + kTakeStyleRva) {
+        g_style_calls.push_back({func - base_addr, static_cast<uintptr_t>(args[0]), static_cast<uint32_t>(args[1])});
+        return true;
+    }
+    if (func == base_addr + kDropIconRva) {
+        const uint32_t handle = static_cast<uint32_t>(args[1]);
+        const uint32_t i = handle >> 8;
+        const uintptr_t pool = region_get<uint64_t>(base_addr + kIconPoolRva);
+        if (pool) {
+            const uintptr_t taken = region_get<uint64_t>(pool + 0x28);
+            if (taken && find_region(taken + i * 4, 4))
+                region_put<uint32_t>(taken + i * 4, 0);
+        }
+        return true;
+    }
+    if (func == base_addr + kAllocRva) {
+        if (out_rax)
+            *out_rax = reinterpret_cast<uint64_t>(g_place_alloc.data());
+        return true;
+    }
+    if (func == base_addr + kMakeIconRva) {
+        const uintptr_t pool = region_get<uint64_t>(base_addr + kIconPoolRva);
+        if (!pool) return true;
+        const uintptr_t icons = region_get<uint64_t>(pool);
+        const uintptr_t taken = region_get<uint64_t>(pool + 0x28);
+        uint32_t count = region_get<uint32_t>(pool + 0xC);
+        const int i = g_make_icon_next++;
+        if (static_cast<uint32_t>(i) >= count) {
+            count = static_cast<uint32_t>(i + 1);
+            region_put<uint32_t>(pool + 0xC, count);
+        }
+        const uintptr_t icon = icons + static_cast<uintptr_t>(i) * kMapIcon;
+        const uintptr_t place = args[2] ? *reinterpret_cast<uintptr_t*>(args[2]) : 0;
+        if (args[2])
+            *reinterpret_cast<uintptr_t*>(args[2]) = 0; // taken over, as the game does
+        const uint32_t handle = static_cast<uint32_t>(i << 8) | 1u;
+        region_put<uint32_t>(icon + kMapIconHandle, handle);
+        if (place) {
+            const float* xyz = reinterpret_cast<const float*>(place + 0x10);
+            const float at[3] = {xyz[0], xyz[1], xyz[2]};
+            fake_write(icon + kMapIconAt, reinterpret_cast<const uint8_t*>(at), sizeof at);
+        }
+        region_put<uint32_t>(icon + kMapIconGoing, 0);
+        region_put<uint32_t>(taken + static_cast<uintptr_t>(i) * 4, (handle & 0xFF) << 24 | 0xFFFFFF);
+        if (out_rax)
+            *out_rax = icon;
+        return true;
+    }
     if (game.fail_native && (game.fail_rva == 0 || func == base_addr + game.fail_rva))
         return fail(11);
     if (argc < 1)
@@ -698,6 +767,33 @@ void setup_host()
         add_region(host.title_base + kRegionLaidOutRva2, sizeof kRegionLaidOutCode2);
         fake_write(host.title_base + kRegionLaidOutRva2, kRegionLaidOutCode2, sizeof kRegionLaidOutCode2);
     }
+    host.hooks.stage_patch = &fake_stage_patch;
+    host.hooks.stage_call = &fake_stage_call;
+    auto code = [&](uint32_t rva, std::vector<uint8_t> bytes) {
+        if (find_region(host.title_base + rva, bytes.size()))
+            return;
+        add_region(host.title_base + rva, bytes.size());
+        fake_write(host.title_base + rva, bytes.data(), bytes.size());
+    };
+    // Route, stops and heat signatures checked at entry.
+    code(kSearchRva, {0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54});
+    code(kSeedRva, {0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54});
+    code(kAllowedRva, {0x56,0x57,0x53,0x45,0x8B,0x50,0x0C});
+    code(kHandOverRva, {0x48,0x8D,0x81,0xB0,2,0,0,0x48,0x8D,0x91,0x10,2,0,0,0x41,0xB8,4,0,0,0,0x48,0x89,0xC1,0xE9});
+    code(kLoopCutRva, {0x41,0x83,0xF8,2,0x7C,0x34,0x44,0x8B,0x0A,0xB9,1,0,0,0,0x44,0x3B,0x0C,0x8A,0x74,0x24});
+    code(kEndCutRva, {0xFF,0x48,0x8B,0x54,0x24,0x48,0x41,0x83,0xFE,3,0x0F,0x8C,0x8F,0,0,0});
+    code(kEndCutDoneRva, {0xC5,0xF8,0x28,0x74,0x24,0x70});
+    code(kEndBesideRva, {0x41,0x56,0x56,0x57,0x53,0x48,0x81,0xEC});
+    code(kPointsCallRva - 6, {0x48,0x89,0xF1,0x48,0x89,0xFA,0xE8,0x22,0x28,0x1B,0x02,0x8A,0x47,0x08,0xE9,0xB2,0,0,0});
+    code(kPointsRva, {0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x56,0x57,0x55,0x53,0x48,0x81,0xEC,0x38,1,0,0});
+    for (const Code& c : kIconCode)
+        code(c.rva, std::vector<uint8_t>(c.bytes, c.bytes + c.count));
+    code(kMapUpdate.rva, std::vector<uint8_t>(kMapUpdate.bytes, kMapUpdate.bytes + kMapUpdate.count));
+    code(kMapClear.rva, std::vector<uint8_t>(kMapClear.bytes, kMapClear.bytes + kMapClear.count));
+    for (const Code& c : kRecordCode)
+        code(c.rva, std::vector<uint8_t>(c.bytes, c.bytes + c.count));
+    for (const Code& c : kSearchCode)
+        code(c.rva, std::vector<uint8_t>(c.bytes, c.bytes + c.count));
 }
 
 pengvin_hook_callback_fn staged_before(uint32_t rva)
@@ -705,6 +801,13 @@ pengvin_hook_callback_fn staged_before(uint32_t rva)
     for (const StagedEntry& e : g_staged)
         if (e.addr == host.title_base + rva)
             return e.before;
+    return nullptr;
+}
+pengvin_hook_callback_fn staged_after(uint32_t rva)
+{
+    for (const StagedEntry& e : g_staged)
+        if (e.addr == host.title_base + rva)
+            return e.after;
     return nullptr;
 }
 
@@ -778,8 +881,30 @@ void reset_route_state()
     g_auto_dead = false;
     g_auto_said = kAutoOff;
     g_do = Do::Nothing;
-    g_stops_state = kStopsOff;
+    g_stops_state = kStopsOn;
     g_north_put = false;
+    {
+        const Locked hold(g_route_lock);
+        g_stops.clear();
+        g_police.clear();
+        g_question = {};
+        g_end = {};
+    }
+    g_route_version = 1, g_planned_version = 1, g_route_changed = 0;
+    g_route_ours = false, g_route_left = false, g_route_partial = false, g_passes_end = false;
+    for (Trip& trip : g_trips)
+        trip = Trip{};
+    g_whole_task = nullptr, g_own_task = nullptr, g_our_request = nullptr;
+    g_have_filter = false, g_filter[0] = 0;
+    g_search_mine = false, g_searching.clear();
+    g_police_fresh = false, g_police_mattered = false, g_route_dead = false;
+    g_stops_dead = false, g_heat_dead = false;
+    g_me_known = false, g_me = {};
+    g_find_metres = kFindUnknown, g_menu_open_at = 0;
+    g_style_calls.clear();
+    g_clear_wp_calls = g_set_wp_calls = 0;
+    g_make_icon_next = 1;
+    g_auto_began = false;
     for (Arrow& a : g_arrows)
         a = Arrow{};
     for (Arrow& a : g_signs)
@@ -858,13 +983,16 @@ void test_entry()
     expect(callbacks.tick && callbacks.overlay && callbacks.on_key && callbacks.shutdown, "callbacks are installed");
 
     // Hooks are staged with the exact title prologues.
-    expect(g_staged.size() == 6, "entry hooks are staged");
+    expect(g_staged.size() == 9, "entry hooks are staged");
     const StagedEntry* route = nullptr;
     const StagedEntry* frame = nullptr;
     const StagedEntry* copy = nullptr;
     const StagedEntry* close = nullptr;
     const StagedEntry* region = nullptr;
     const StagedEntry* update = nullptr;
+    const StagedEntry* search = nullptr;
+    const StagedEntry* handover = nullptr;
+    const StagedEntry* map_update = nullptr;
     for (const StagedEntry& e : g_staged) {
         if (e.addr == host.title_base + kStartRouteRva)
             route = &e;
@@ -878,7 +1006,24 @@ void test_entry()
             region = &e;
         if (e.addr == host.title_base + kMinimapUpdateRva2)
             update = &e;
+        if (e.addr == host.title_base + kSearchRva)
+            search = &e;
+        if (e.addr == host.title_base + kHandOverRva)
+            handover = &e;
+        if (e.addr == host.title_base + kMapUpdateRva)
+            map_update = &e;
     }
+    expect(search && search->before && search->after && handover && handover->before && map_update && map_update->before &&
+               map_update->after,
+           "the route search, hand-over and map update entry hooks are staged");
+    expect(g_staged_calls.size() == 3, "the seed, road-points and map-clear calls are hooked");
+    bool seed_call = false, points_call = false, clear_call = false;
+    for (const StagedCall& c : g_staged_calls) {
+        seed_call = seed_call || (c.site == host.title_base + kSeedCallRva && c.target == host.title_base + kSeedRva);
+        points_call = points_call || (c.site == host.title_base + kPointsCallRva && c.target == host.title_base + kPointsRva);
+        clear_call = clear_call || (c.site == host.title_base + kMapClearRva && c.target == host.title_base + kClearWaypointRva);
+    }
+    expect(seed_call && points_call && clear_call, "the call hooks point at the right sites and targets");
     expect(route && route->before, "the route start entry is hooked");
     expect(route && route->expected == std::vector<uint8_t>(std::begin(kStartRouteBytes), std::end(kStartRouteBytes)),
            "the route start expects the 1.0.2.1 prologue bytes");
@@ -892,9 +1037,9 @@ void test_entry()
     expect(route && route->gate == nullptr && frame && frame->gate == nullptr, "hooks have no gate");
 
     // The float-argument stubs: movd xmm1, edx; jmp [rip+0]; target.
-    expect(g_stubs.size() == 2, "two icon float stubs are allocated");
+    expect(g_stubs.size() == 4, "two icon float stubs and two route patch stubs are allocated");
     const uint8_t expected_head[10] = {0x66, 0x0F, 0x6E, 0xCA, 0xFF, 0x25, 0x00, 0x00, 0x00, 0x00};
-    for (std::size_t i = 0; i < g_stubs.size() && i < g_stub_addrs.size(); ++i) {
+    for (std::size_t i = 0; i < 2 && i < g_stubs.size() && i < g_stub_addrs.size(); ++i) {
         expect(g_stubs[i].size() == 18, "stub is 18 bytes");
         expect(std::memcmp(g_stubs[i].data(), expected_head, sizeof expected_head) == 0, "stub begins movd xmm1,edx; jmp [rip+0]");
         uintptr_t target = 0;
@@ -975,7 +1120,7 @@ void test_entry()
     host.title_image_size = kImageSize + 0x1000;
     clear_logs();
     expect(pengvin_mod_entry(&host, &callbacks), "a converted title larger in memory is accepted");
-    expect(g_staged.size() == 6, "entry hooks are still staged on a converted title");
+    expect(g_staged.size() == 9, "entry hooks are still staged on a converted title");
     expect(logs_contain("converted copy"), "the converted title is logged");
     expect(!g_disabled, "the mod is active on a converted title");
     setup_host();
@@ -2022,15 +2167,193 @@ void test_style_presets_and_action_rows()
     on_key(0, PENGVIN_VK_RETURN, true, 0, 0);
     expect(g_do == Do::Drive, "Enter on Auto drive asks for auto drive");
     g_do = Do::Nothing;
-    // Stops are disabled in this build.
+    // Stops are active once installed; unavailable when the map code was not as expected.
     const Row& stops = row_at(1, 0);
-    expect(std::string(row_help(stops)).find("Does not work here") != std::string::npos, "the Stops tab explains it is not ported yet");
+    expect(std::string(row_help(stops)).find("Does not work here") == std::string::npos, "the Stops tab is active when installed");
+    g_stops_state = kStopsOff;
+    expect(std::string(row_help(stops)).find("Does not work here") != std::string::npos,
+           "the Stops tab explains when the map code is not as expected");
+    g_stops_state = kStopsOn;
     g_menu_tab = 1;
     g_menu_row = 1;
-    clear_logs();
     on_key(0, PENGVIN_VK_RETURN, true, 0, 0);
-    expect(logs_contain("does not port multi-stop routes"), "using a Stops action logs that it is not ported");
+    expect(g_do == Do::Order, "Enter on Shortest order asks for the stops to be ordered");
+    g_do = Do::Nothing;
     g_menu_open = false;
+}
+
+
+void test_stops_finder_and_map_hooks()
+{
+    reset_route_state();
+    expect(g_route_works && g_stops_state.load() == kStopsOn && g_icons_work && g_stops_work,
+           "the route, icon and stops hooks are all in on this title");
+    expect(g_records_work && g_search_works, "the wanted-area and search-circle code checks pass");
+    // The GPS manager and its four slots: scripted() reads slot 1's kind byte.
+    const uintptr_t manager = 0x840000000ULL, slots = 0x841000000ULL;
+    add_region(host.title_base + kManagerRva, 8);
+    add_region(manager, 0x40);
+    add_region(slots, 4 * kSlotBytes);
+    region_put<uint64_t>(host.title_base + kManagerRva, manager);
+    region_put<uint64_t>(manager + 0x30, slots);
+    expect(!scripted(), "no script is at work with an empty slot 1");
+    region_put<uint8_t>(slots + kSlotBytes + kSlotKind, 1);
+    expect(scripted(), "slot 1 with a kind is a script's route: the game's rules stay");
+    region_put<uint8_t>(slots + kSlotBytes + kSlotKind, 0);
+
+    // The trip note: a hand-over with the player's waypoint task is that request; a trial's is not.
+    const uintptr_t task = 0x842000000ULL, context = 0x843000000ULL, holder = 0x844000000ULL;
+    add_region(task, 0x260);
+    add_region(context, 0x60);
+    add_region(holder, 0x10);
+    region_put<uint64_t>(task + 8, context);
+    region_put<uint64_t>(context + 0x58, holder);
+    region_put<uint64_t>(holder + 8, slots);
+    region_put<uint8_t>(slots + kSlotKind, kBlipKind);
+    const float from[3] = {10.0f, 20.0f, 0.0f}, to[3] = {110.0f, 120.0f, 0.0f};
+    fake_write(task + 0x210, reinterpret_cast<const uint8_t*>(from), sizeof from);
+    fake_write(task + 0x220, reinterpret_cast<const uint8_t*>(to), sizeof to);
+    expect(!own_request(reinterpret_cast<const std::uint8_t*>(task + 0x210)), "before a hand-over, no request is known as the waypoint's");
+    note_task(reinterpret_cast<const std::uint8_t*>(task));
+    expect(own_request(reinterpret_cast<const std::uint8_t*>(task + 0x210)), "the hand-over marks the waypoint task's request as the player's own");
+    expect(!own_request(reinterpret_cast<const std::uint8_t*>(task + 0x220)), "a request with other start/end points is not the player's");
+    const uintptr_t req = 0x845000000ULL;
+    add_region(req, 0x100);
+    region_put<uint32_t>(req + 0x28, 0xA00);
+    region_put<uint8_t>(req + 0x8A, 1);
+    region_put<uint8_t>(req + 0x8B, 1);
+    region_put<uint8_t>(req + 0x8C, 1);
+    expect(gps_request(reinterpret_cast<const std::uint8_t*>(req)), "a GPS-shaped request is recognised");
+    region_put<uint32_t>(req + 0x28, 0);
+    expect(!gps_request(reinterpret_cast<const std::uint8_t*>(req)), "a traffic request is not ours to plan");
+    region_put<uint8_t>(slots + kSlotKind, 0);
+
+    // A map icon pool with two places: a Food shop and the waypoint's own icon.
+    const uintptr_t pool = 0x820000000ULL, icons = 0x821000000ULL, taken = 0x822000000ULL;
+    const uintptr_t styles = 0x823000000ULL, kinds = 0x824000000ULL, maker = 0x825000000ULL;
+    const uintptr_t waypoint = 0x826000000ULL;
+    add_region(host.title_base + kIconPoolRva, 8);
+    add_region(pool, 0x40);
+    add_region(icons, 4 * kMapIcon);
+    add_region(taken, 4 * 4);
+    add_region(styles, 4);
+    add_region(kinds, 0x120);
+    add_region(host.title_base + kIconKindRva, 8);
+    add_region(host.title_base + kIconMakerRva, 8);
+    add_region(waypoint, 0x30);
+    add_region(host.title_base + kWaypointRva, 8);
+    region_put<uint64_t>(host.title_base + kIconPoolRva, pool);
+    region_put<uint64_t>(pool, icons);
+    region_put<uint32_t>(pool + 8, kMapIcon);
+    region_put<uint32_t>(pool + 0xC, 4);
+    region_put<uint64_t>(pool + 0x28, taken);
+    region_put<uint64_t>(host.title_base + kIconKindRva, kinds);
+    region_put<uint32_t>(kinds + 0x118, 0x12345678);
+    region_put<uint64_t>(host.title_base + kIconMakerRva, maker);
+    region_put<uint32_t>(styles, 1);
+    const auto make_icon = [&](int i, uint32_t handle, float x, float y, uint32_t picture) {
+        const uintptr_t icon = icons + static_cast<uintptr_t>(i) * kMapIcon;
+        const float at[3] = {x, y, 5.0f};
+        fake_write(icon + kMapIconAt, reinterpret_cast<const uint8_t*>(at), sizeof at);
+        region_put<uint32_t>(icon + kMapIconHandle, handle);
+        region_put<uint32_t>(icon + kMapIconPicture, picture);
+        region_put<uint32_t>(icon + kMapIconSprite, 1);
+        region_put<uint32_t>(icon + kMapIconStyles, 1);
+        region_put<uint64_t>(icon + kMapIconStyleList, styles);
+        region_put<uint32_t>(icon + kMapIconGoing, 0);
+        region_put<uint32_t>(taken + static_cast<uintptr_t>(i) * 4, (handle & 0xFF) << 24 | 0xFFFFFF);
+    };
+    make_icon(1, 0x101, 100.0f, 200.0f, 0x881D1193); // Food
+    make_icon(2, 0x201, 300.0f, 400.0f, 0x48B01986); // Convenience store, the waypoint
+    const uintptr_t wp_icon = icons + 2 * kMapIcon;
+    region_put<uint64_t>(host.title_base + kWaypointRva, waypoint);
+    region_put<uint64_t>(waypoint + 8, wp_icon);
+    region_put<uint32_t>(waypoint + 0x10, kFollowsPlace);
+    const float wp_xy[2] = {300.0f, 400.0f};
+    fake_write(waypoint + 0x14, reinterpret_cast<const uint8_t*>(wp_xy), sizeof wp_xy);
+
+    Place wp;
+    expect(waypoint_place(wp) && near_to(wp.at.x, 300.0f) && wp.icon == 0x201, "the waypoint and its icon are read");
+    const std::vector<Place> food = places_of(6);
+    expect(food.size() == 1 && food[0].icon == 0x101 && near_to(food[0].at.x, 100.0f),
+           "the place finder knows only the discovered map icons of that kind");
+
+    // set_route makes the shop a stop on the existing icon and keeps the waypoint as the end.
+    const Place stop_place{{100.0f, 200.0f, 5.0f}, 0x101}, end{{300.0f, 400.0f, 5.0f}, 0x201};
+    set_route({stop_place, end});
+    expect(stops_now().size() == 1 && stops_now()[0].on_icon && stops_now()[0].handle == 0x101 && near_to(stops_now()[0].at.x, 100.0f),
+           "a game icon becomes a stop without making a pin");
+    expect(route_now().size() == 2 && route_now().back().icon == 0x201, "the route is the stop and then the waypoint");
+    expect(g_set_wp_calls == 0, "the waypoint was already at the route's end: it is not set again");
+    dress_icons();
+    bool ringed = false;
+    for (const StyleCall& c : g_style_calls)
+        ringed = ringed || (c.rva == kAddStyleRva && c.what == kRing && c.icon == icons + kMapIcon);
+    expect(ringed, "a stop on a game icon gets the ring style round it");
+
+    // A click on that stop's icon takes it off the route.
+    const uintptr_t cursor = 0x830000000ULL, owner = 0x832000000ULL, view = 0x831000000ULL;
+    add_region(cursor, 0x400);
+    add_region(owner, 0x40);
+    add_region(view, 0x500);
+    region_put<uint64_t>(cursor + 0x30, owner);
+    region_put<uint64_t>(owner + 0x10, view);
+    region_put<uint64_t>(view, host.title_base + 0x619E740);
+    region_put<uint64_t>(view + 0x1C0, 1);
+    region_put<uint32_t>(view + 0x450, 0);
+    region_put<float>(cursor + kCursorAt, 500.0f);
+    region_put<float>(cursor + kCursorAt + 4, 500.0f);
+    region_put<uint32_t>(cursor + kCursorHover, 0x101);
+    region_put<uint8_t>(cursor + kCursorPress, 1);
+    region_put<uint8_t>(cursor + kCursorPick, 1);
+    pengvin_regs_t regs{};
+    regs.rcx = cursor;
+    pengvin_hook_callback_fn map_before = staged_before(kMapUpdateRva), map_after = staged_after(kMapUpdateRva);
+    clear_logs();
+    map_before(0, &regs);
+    expect(stops_now().size() == 1, "the game is held back on a stop's click until after its map frame");
+    map_after(0, &regs);
+    expect(stops_now().empty() && logs_contain("one taken off the route"), "a click on a stop removes it from the route");
+
+    // The finder's nearest choice adds the shop as the next stop.
+    clear_stops();
+    g_me_known = true;
+    g_me = {90.0f, 200.0f, 5.0f};
+    clear_logs();
+    find_place(6, false);
+    expect(stops_now().size() == 1 && stops_now()[0].handle == 0x101 && logs_contain("find: 1 near, the nearest 10 m away"),
+           "go to the nearest adds the closest discovered shop as a stop");
+    // Clear route through the action queue: no mission, waypoint exists, both stop and waypoint go.
+    g_do = Do::Clear;
+    obey();
+    expect(stops_now().empty() && g_clear_wp_calls == 1, "Clear route takes away the stops and the waypoint");
+
+    // A new pin on the map with the waypoint not moving: a stop added for it uses a fresh pin.
+    clear_stops();
+    g_make_icon_next = 3; // a free slot in the pool
+    Place fresh{{50.0f, 60.0f, 5.0f}, 0};
+    // Route with a new stop at an icon-less place (uses make_pin / Alloc / MakeIcon title calls).
+    set_route({fresh, end});
+    expect(stops_now().size() == 1 && !stops_now()[0].on_icon && stops_now()[0].handle != 0,
+           "a place that is not a map icon gets a pin made with the game's icon maker");
+
+    // A stop is passed automatically when the player stops near it, and the route is planned again.
+    reset_route_state();
+    expect(stops_mode() == 1, "clicks add stops by default");
+    cfg_set_choice(cfg.stops, 2);
+    expect(stops_mode() == 2, "stops=2 is clicks only with T held");
+    cfg_set_choice(cfg.stops, 0);
+    expect(stops_mode() == 0, "stops=0 switches clicks off");
+    // route_changed and replan_wanted: one replan after the stops settle.
+    g_planned_version = g_route_version.load();
+    route_changed();
+    expect(g_route_version == 2 && !replan_wanted(), "a fresh change waits 400 ms before the tick replans");
+    g_route_changed = now_ms() - 500;
+    expect(replan_wanted() && !replan_wanted(), "replan_wanted fires once for each change of the stops");
+    // heat_tick with avoidance off leaves no police areas and no fault.
+    cfg_set_bool(cfg.avoid_police, false);
+    heat_tick();
+    expect(g_police.empty() && !g_heat_dead, "police avoidance off reads no areas and keeps working");
 }
 
 } // namespace
@@ -2053,6 +2376,7 @@ int main()
     test_auto_drive();
     test_minimap_place_and_north();
     test_style_presets_and_action_rows();
+    test_stops_finder_and_map_hooks();
     std::printf(g_failed ? "%d check(s) failed\n" : "x3gps: all checks passed\n", g_failed);
     return g_failed ? 1 : 0;
 }
