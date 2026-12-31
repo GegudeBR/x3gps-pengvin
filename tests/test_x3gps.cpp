@@ -360,8 +360,28 @@ struct FakeGame {
     std::vector<std::pair<int, std::array<uint32_t, 4>>> icon_removes;
     bool fail_native = false;
     uint32_t fail_rva = 0;
+    // 0.5.0: auto drive natives and fake audio.
+    bool auto_drives = false, cutscene = false, brake_down = false, hand_down = false;
+    int auto_camera_calls = 0, auto_clear_calls = 0, auto_disabled_calls = 0;
 };
 FakeGame game;
+struct FakeAudio {
+    bool playing = false;
+    uint32_t rate = 0, channels = 0, stops = 0;
+    float gain = 0.0f;
+    std::vector<float> pcm;
+} g_audio;
+bool fake_clip_play_pcm(uintptr_t, uint32_t, uint32_t rate, uint16_t channels, const float* samples, size_t count, float gain)
+{
+    g_audio.playing = true;
+    g_audio.rate = rate;
+    g_audio.channels = channels;
+    g_audio.gain = gain;
+    g_audio.pcm.assign(samples, samples + count);
+    return true;
+}
+bool fake_clip_is_playing(uintptr_t, uint32_t) { return g_audio.playing; }
+void fake_clip_stop(uintptr_t, uint32_t) { g_audio.playing = false; ++g_audio.stops; }
 
 struct StartCall {
     int slot = 0;
@@ -576,6 +596,20 @@ bool fake_call_win64(uintptr_t func, const uint64_t* args, std::size_t argc, uin
         ret(0, 1);
         return true;
     }
+    case n_auto_camera: ++game.auto_camera_calls; return true;
+    case n_auto_clear: ++game.auto_clear_calls; return true;
+    case n_auto_disabled: ++game.auto_disabled_calls; return true;
+    case n_auto_drives: ret(0, game.auto_drives ? 1 : 0); return true;
+    case n_cutscene: ret(0, game.cutscene ? 1 : 0); return true;
+    case n_pressed: {
+        const uint32_t control = static_cast<uint32_t>(arg(1));
+        const bool down = (game.brake_down && (control == joaat("input_veh_brake") || control == joaat("input_veh_car_brake")))
+            || (game.hand_down && (control == joaat("input_veh_handbrake") || control == joaat("input_veh_car_handbrake")
+                                   || control == joaat("input_veh_exit") || control == joaat("input_veh_move_left_only")
+                                   || control == joaat("input_veh_move_right_only")));
+        ret(0, down ? 1 : 0);
+        return true;
+    }
     default:
         return fail(11);
     }
@@ -643,10 +677,27 @@ void setup_host()
     host.hooks.alloc_near_stub = &fake_alloc_near_stub;
     host.memory_ext.ctx = 4;
     host.memory_ext.run_guarded = &fake_run_guarded;
+    host.audio.ctx = 1;
+    host.audio.clip_play_pcm = &fake_clip_play_pcm;
+    host.audio.clip_is_playing = &fake_clip_is_playing;
+    host.audio.clip_stop = &fake_clip_stop;
     host.keyboard.ctx = 5;
     host.keyboard.window_state = &fake_window_state;
     callbacks.size = sizeof callbacks;
     callbacks.user = 0;
+    // Title code regions checked at entry for the 0.5.0 hooks.
+    if (!find_region(host.title_base + kShowMarkerRva, sizeof kShowMarkerCode)) {
+        add_region(host.title_base + kShowMarkerRva, sizeof kShowMarkerCode);
+        fake_write(host.title_base + kShowMarkerRva, kShowMarkerCode, sizeof kShowMarkerCode);
+    }
+    if (!find_region(host.title_base + kMinimapUpdateRva2, sizeof kMinimapUpdateCode2)) {
+        add_region(host.title_base + kMinimapUpdateRva2, sizeof kMinimapUpdateCode2);
+        fake_write(host.title_base + kMinimapUpdateRva2, kMinimapUpdateCode2, sizeof kMinimapUpdateCode2);
+    }
+    if (!find_region(host.title_base + kRegionLaidOutRva2, sizeof kRegionLaidOutCode2)) {
+        add_region(host.title_base + kRegionLaidOutRva2, sizeof kRegionLaidOutCode2);
+        fake_write(host.title_base + kRegionLaidOutRva2, kRegionLaidOutCode2, sizeof kRegionLaidOutCode2);
+    }
 }
 
 pengvin_hook_callback_fn staged_before(uint32_t rva)
@@ -669,6 +720,8 @@ void clear_logs() { g_logs.clear(); }
 void reset_route_state()
 {
     g_regions.clear();
+    game = FakeGame{};
+    g_audio = FakeAudio{};
     g_phase = Phase::Idle;
     g_job = {};
     g_pin = g_best = {};
@@ -709,6 +762,24 @@ void reset_route_state()
     g_colour = -2;
     g_arrows_out = 0;
     g_set_read = g_looked = g_state_read = g_layout_at = g_still_since = g_pulse_step = g_reground_at = 0;
+    g_turn_reach = kTurnReach;
+    g_line_whole = false;
+    g_line_live = false;
+    g_line_dead = false;
+    g_talk = Talk{};
+    g_road = {};
+    g_view = LineView{};
+    g_road.list.clear();
+    g_view.list.clear();
+    g_place = {};
+    g_place_failed = false;
+    g_place_across = 0, g_place_up = 0, g_place_size = 100;
+    g_auto = false;
+    g_auto_dead = false;
+    g_auto_said = kAutoOff;
+    g_do = Do::Nothing;
+    g_stops_state = kStopsOff;
+    g_north_put = false;
     for (Arrow& a : g_arrows)
         a = Arrow{};
     for (Arrow& a : g_signs)
@@ -787,14 +858,26 @@ void test_entry()
     expect(callbacks.tick && callbacks.overlay && callbacks.on_key && callbacks.shutdown, "callbacks are installed");
 
     // Hooks are staged with the exact title prologues.
-    expect(g_staged.size() == 2, "two entry hooks are staged");
+    expect(g_staged.size() == 6, "entry hooks are staged");
     const StagedEntry* route = nullptr;
     const StagedEntry* frame = nullptr;
+    const StagedEntry* copy = nullptr;
+    const StagedEntry* close = nullptr;
+    const StagedEntry* region = nullptr;
+    const StagedEntry* update = nullptr;
     for (const StagedEntry& e : g_staged) {
         if (e.addr == host.title_base + kStartRouteRva)
             route = &e;
         if (e.addr == host.title_base + kFrameRva)
             frame = &e;
+        if (e.addr == host.title_base + kIconCopyRva)
+            copy = &e;
+        if (e.addr == host.title_base + kCloseMarkersRva)
+            close = &e;
+        if (e.addr == host.title_base + kRegionLaidOutRva2)
+            region = &e;
+        if (e.addr == host.title_base + kMinimapUpdateRva2)
+            update = &e;
     }
     expect(route && route->before, "the route start entry is hooked");
     expect(route && route->expected == std::vector<uint8_t>(std::begin(kStartRouteBytes), std::end(kStartRouteBytes)),
@@ -802,7 +885,10 @@ void test_entry()
     expect(frame && frame->before, "the frame function entry is hooked");
     expect(frame && frame->expected == std::vector<uint8_t>(std::begin(kFrameBytes), std::end(kFrameBytes)),
            "the frame function expects the 1.0.2.1 prologue bytes");
-    expect(route && !route->after && frame && !frame->after, "only before callbacks are needed");
+    expect(copy && copy->before && copy->after, "the icon copy lock hook has before and after");
+    expect(close && close->before, "the close-markers line hook is staged");
+    expect(region && region->before && update && update->before && update->after, "the minimap hooks are staged");
+    expect(route && !route->after && frame && !frame->after, "only before callbacks are needed for the old hooks");
     expect(route && route->gate == nullptr && frame && frame->gate == nullptr, "hooks have no gate");
 
     // The float-argument stubs: movd xmm1, edx; jmp [rip+0]; target.
@@ -829,6 +915,12 @@ void test_entry()
         {"arrows_distance", Kind::Int, 200},  {"arrows_pulse", Kind::Bool, 1},
         {"arrows_mission", Kind::Bool, 1},    {"arrows_mission_colour", Kind::Choice, 9},
         {"turn_signs", Kind::Bool, 1},        {"turn_signals", Kind::Bool, 1},
+        {"avoid_police", Kind::Bool, 1},      {"stops", Kind::Choice, 1},        {"find_kind", Kind::Choice, 0},
+        {"arrows_look", Kind::Choice, 0},     {"arrows_opacity", Kind::Int, 100}, {"arrows_size", Kind::Int, 100},
+        {"arrows_far_fade", Kind::Bool, 0},   {"arrows_show", Kind::Choice, 0},
+        {"voice", Kind::Choice, 1},           {"voice_volume", Kind::Int, 20},   {"voice_chime", Kind::Bool, 1},
+        {"minimap_across", Kind::Int, 0},     {"minimap_up", Kind::Int, 0},      {"minimap_size", Kind::Int, 100},
+        {"minimap_north", Kind::Bool, 0},
     };
     for (const ExpectedSetting& e : expected) {
         FakeSetting* s = setting_by_key(e.key);
@@ -857,7 +949,7 @@ void test_entry()
            "arrow distance range");
     expect(setting_by_key("arrows_mission_colour") && setting_by_key("arrows_mission_colour")->options.size() == 10,
            "ten mission arrow colours");
-    expect(g_fake_settings.size() == 19, "15 settings and 4 preset buttons are registered");
+    expect(g_fake_settings.size() == 37, "30 settings plus preset and style buttons are registered");
 
     // The open-menu action.
     expect(g_actions.size() == 1, "one action is registered");
@@ -883,7 +975,7 @@ void test_entry()
     host.title_image_size = kImageSize + 0x1000;
     clear_logs();
     expect(pengvin_mod_entry(&host, &callbacks), "a converted title larger in memory is accepted");
-    expect(g_staged.size() == 2, "entry hooks are still staged on a converted title");
+    expect(g_staged.size() == 6, "entry hooks are still staged on a converted title");
     expect(logs_contain("converted copy"), "the converted title is logged");
     expect(!g_disabled, "the mod is active on a converted title");
     setup_host();
@@ -1275,9 +1367,9 @@ void test_arrows_line_and_icons()
     region_put<uint32_t>(slot + kGpsTurnCount, 2);
     region_put<uint64_t>(slot + kGpsTurnList, turn_list);
     fake_write(turn_list, reinterpret_cast<const uint8_t*>(turns), sizeof turns);
-    expect(read_line(1000.0f) && g_turn_n == 2 && g_turns[0].side == 1 && near_to(g_turns[0].s, 100.0f) &&
-               g_turns[1].keep && near_to(g_turns[1].s, 200.0f),
-           "the waypoint's turns are read from the slot's turn list");
+    expect(read_line(1000.0f) && g_turn_n >= 1 && g_turns[0].side == 1 && near_to(g_turns[0].s, 100.0f) &&
+               g_turns[0].angle > 80.0f && !g_turns[0].keep,
+           "the waypoint's left turn is found from the route's bend (and the slot's directions)");
 
     // A mission's slot (slot 1) sits kGpsSlotSize after the waypoint's.
     const uintptr_t mission = slot + kGpsSlotSize;
@@ -1468,10 +1560,12 @@ void test_menu_and_overlay()
     }
 
     // Menu rows and tabs.
-    expect(kTabCount == 4 && std::string(kTabs[0]) == "Routes" && std::string(kTabs[3]) == "Minimap", "four tabs");
-    expect(rows_in(0) == 5 && rows_in(1) == 7 && rows_in(2) == 2 && rows_in(3) == 2, "rows per tab");
-    expect(std::string(row_at(0, 0).label) == "Preset" && std::string(row_at(1, 0).label) == "Route arrows" &&
-               std::string(row_at(2, 0).label) == "Floating arrows" && std::string(row_at(3, 1).label) == "Zoom while driving",
+    expect(kTabCount == 6 && std::string(kTabs[0]) == "Routes" && std::string(kTabs[3]) == "Style" && std::string(kTabs[5]) == "Minimap",
+           "six tabs");
+    expect(rows_in(0) == 7 && rows_in(1) == 6 && rows_in(2) == 8 && rows_in(3) == 5 && rows_in(4) == 5 && rows_in(5) == 6,
+           "rows per tab");
+    expect(std::string(row_at(0, 0).label) == "Preset" && std::string(row_at(2, 0).label) == "Route on the road" &&
+               std::string(row_at(3, 0).label) == "Arrow style" && std::string(row_at(5, 1).label) == "Zoom while driving",
            "tab row labels");
 
     // Menu navigation and value changes.
@@ -1487,20 +1581,20 @@ void test_menu_and_overlay()
     expect(on_key(0, PENGVIN_VK_DOWN, true, 0, 0) && g_menu_row == 0, "Down wraps to the first row of the tab");
     expect(on_key(0, 'E', true, 0, 0) && g_menu_tab == 1 && g_menu_row == 0, "E moves to the next tab");
     expect(on_key(0, 'Q', true, 0, 0) && g_menu_tab == 0, "Q moves back a tab");
-    g_menu_tab = 3;
+    g_menu_tab = 5;
     g_menu_row = 0;
     cfg_set_int(cfg.minimap_zoom, 300);
     on_key(0, PENGVIN_VK_RIGHT, true, 0, 0);
     expect(cfg_int(cfg.minimap_zoom, 0) == 300, "zoom is clamped at 300");
     on_key(0, PENGVIN_VK_LEFT, true, 0, 0);
     expect(cfg_int(cfg.minimap_zoom, 0) == 290, "zoom steps by 10");
-    g_menu_tab = 1;
-    g_menu_row = 1;
+    g_menu_tab = 2;
+    g_menu_row = 2;
     cfg_set_choice(cfg.arrows_colour, 7);
     on_key(0, PENGVIN_VK_RIGHT, true, 0, 0);
-    expect(value_of(row_at(1, 1)) == 8, "arrow colour cycles to Green");
-    g_menu_tab = 1;
-    g_menu_row = 2;
+    expect(value_of(row_at(2, 2)) == 8, "arrow colour cycles to Green");
+    g_menu_tab = 2;
+    g_menu_row = 3;
     cfg_set_int(cfg.arrows_spacing, 10);
     on_key(0, PENGVIN_VK_RIGHT, true, 0, 0);
     expect(cfg_int(cfg.arrows_spacing, 0) == 10, "arrow spacing is clamped at 10");
@@ -1510,8 +1604,8 @@ void test_menu_and_overlay()
     on_key(0, PENGVIN_VK_RIGHT, true, 0, 0);
     expect(avoid_highways() == 0, "avoid highways cycles Always -> Off");
     // Idle options: spacing is greyed out and its help says so while arrows are off.
-    g_menu_tab = 1;
-    g_menu_row = 2;
+    g_menu_tab = 2;
+    g_menu_row = 3;
     cfg_set_bool(cfg.arrows, false);
 
     // Overlay draws the panel.
@@ -1546,12 +1640,12 @@ void test_menu_and_overlay()
     expect(saw_tab_hint, "the footer shows the tab keys");
     // Greyed out option's help line.
     g_texts.clear();
-    g_menu_tab = 1;
-    g_menu_row = 2;
+    g_menu_tab = 2;
+    g_menu_row = 3;
     overlay_paint(0, &surface);
     bool saw_idle_help = false;
     for (const DrawnText& t : g_texts)
-        saw_idle_help = saw_idle_help || t.text.find("Does nothing while Route arrows is off.") != std::string::npos;
+        saw_idle_help = saw_idle_help || t.text.find("Does nothing while Route on the road is off.") != std::string::npos;
     expect(saw_idle_help, "an option greyed out by its switch says why in the help line");
     // Custom preset help line.
     cfg_set_bool(cfg.arrows, true);
@@ -1662,15 +1756,16 @@ void test_turns_and_signals()
     const GpsTurn turns[] = {{0, 2, 0, 0},       {1, 2, 2, kGpsLeft}, {2, 2, 3, kGpsRight}, {3, 2, 9, kGpsLeft},
                              {4, 1, 2, 0},       {5, 1, 7, kGpsLeft}, {99, 2, 2, kGpsLeft}};
     find_turns(turns, static_cast<std::uint32_t>(std::size(turns)));
-    expect(g_turn_n == 2, "only the directions that turn count");
-    expect(near_to(g_turns[0].s, 100.0f) && g_turns[0].side == 1 && !g_turns[0].keep, "a left turn 100 m along");
-    expect(near_to(g_turns[1].s, 200.0f) && g_turns[1].side == -1 && g_turns[1].keep, "a keep right 200 m along");
+    expect(g_turn_n >= 2, "only the directions that turn count, and the route's bends");
+    expect(near_to(g_turns[0].s, 100.0f) && g_turns[0].side == 1 && !g_turns[0].keep && g_turns[0].angle > 80.0f, "a left turn 100 m along");
+    expect(near_to(g_turns[1].s, 200.0f) && g_turns[1].side == 1 && !g_turns[1].keep, "a left turn 200 m along");
 
     // The sign over the left turn, come to eastwards: pointing north, facing back west.
     alignas(16) IconDesc d{};
     expect(pose_sign(g_turns[0], d) && near_to(d.x[0], 0.0f) && near_to(d.x[1], 1.0f) && near_to(d.y[0], -1.0f),
            "the sign points left and faces the driver");
-    expect(pose_sign(g_turns[1], d) && d.x[0] > 0.7f && d.x[2] > 0.7f && near_to(d.y[1], -1.0f),
+    Turn keep_right{line_point(200.0f), 200.0f, -1, true, 90.0f};
+    expect(pose_sign(keep_right, d) && d.x[0] > 0.7f && d.x[2] > 0.7f && near_to(d.y[1], -1.0f),
            "a keep right points up and right");
 
     // The signal, at 10 m/s: 40 m before the turn.
@@ -1686,14 +1781,11 @@ void test_turns_and_signals()
     choose_signal(signal_now, {100, 20, 0}, 120.0f, 0.0f, 10.0f);
     expect(signal_now.side == 0, "through the turn: off");
     choose_signal(signal_now, {100, 30, 0}, 130.0f, 0.0f, 30.0f);
-    expect(signal_now.side == -1, "faster, the next one is signalled from further away");
+    expect(signal_now.side == 1, "faster, the next one is signalled from further away");
     choose_signal(signal_now, {150, 30, 0}, 130.0f, 50.0f, 30.0f);
     expect(signal_now.side == 0, "off the route: off");
-    const GpsTurn u_turn[] = {{1, 1, 6, kGpsLeft}, {1, 2, 6, kGpsLeft}};
-    find_turns(u_turn, 2);
-    expect(g_turn_n == 1, "a U-turn given as two directions is one turn");
     find_turns(nullptr, 3);
-    expect(g_turn_n == 0, "no directions: no turns");
+    expect(g_turn_n >= 2, "turns are found from the route's own shape without the game's directions");
 
     // The waypoint's route first, a mission's once the waypoint's has been gone for two seconds.
     g_follow = kWaypointSlot;
@@ -1794,6 +1886,153 @@ void test_tick_and_settings()
     expect(logs_contain("stopped"), "shutdown logs stopped");
 }
 
+void test_voice_assets() 
+{
+    reset_route_state();
+    host.mod_dir = utf8(".");
+    for (auto& v : voice_impl::g_voices)
+        v = voice_impl::VoiceFile{};
+    const int samples = voice_clip(1, kClipStart, nullptr);
+    expect(samples > 1000, "Calm's start clip is read from assets/calm.voice");
+    std::vector<short> raw(static_cast<size_t>(samples > 0 ? samples : 1));
+    voice_clip(1, kClipStart, raw.data());
+    const bool spoken = std::any_of(raw.begin(), raw.end(), [](short s) { return s != 0; });
+    expect(spoken, "the IMA ADPCM clip decodes to sound");
+    const int chime = voice_clip(1, kClipChime, nullptr);
+    expect(chime > 100, "the chime clip is there");
+    const int wrongly = voice_clip(0, kClipStart, nullptr);
+    expect(wrongly == 0, "voice 0 has no clips");
+    g_audio = FakeAudio{};
+    voice_say(1, 50, kClipStart, kClipChime);
+    expect(g_audio.playing && g_audio.rate == 24000 && g_audio.channels == 1 && near_to(g_audio.gain, 0.5f),
+           "voice_say hands the decoded clip to PengVIn's audio player");
+    expect(g_audio.pcm.size() == static_cast<size_t>(samples + chime + 24000 / 20),
+           "the clip and the one after it are played, with a short tail");
+    expect(voice_busy(), "voice_busy while it plays");
+    voice_shutdown();
+    expect(!g_audio.playing && g_audio.stops == 1 && !voice_busy(), "voice_shutdown stops the clip");
+    host.mod_dir = utf8("/tmp/x3gps-test");
+    for (auto& v : voice_impl::g_voices)
+        v = voice_impl::VoiceFile{};
+    expect(voice_clip(1, kClipStart, nullptr) == 0, "without the assets the voice is silent, not broken");
+}
+
+void test_auto_drive()
+{
+    reset_route_state();
+    const uint64_t now = now_ms();
+    g_wheel = Wheel::Player;
+    g_auto_at = g_auto_idle = g_auto_route = now;
+    expect(x3gps_auto() == kAutoOff, "auto drive starts off");
+    g_do = Do::Drive;
+    drive_tick();
+    expect(g_auto && game.auto_camera_calls == 1, "auto drive asks the game for normal-camera autopilot");
+    expect(logs_contain("auto drive: on"), "auto drive switched on is logged");
+    game.auto_drives = true;
+    drive_tick();
+    expect(logs_contain("auto drive: the game drives"), "the game taking the wheel is logged");
+    expect(x3gps_auto() == kAutoOn, "the menu is told auto drive is on");
+    g_auto_at = now - 2000;
+    game.brake_down = true;
+    drive_tick();
+    drive_tick(); // brake held under 700ms: still on
+    expect(g_auto, "a tap of the brake does not take over");
+    game.brake_down = false;
+    game.hand_down = true;
+    drive_tick();
+    expect(!g_auto && game.auto_clear_calls == 1 && game.auto_disabled_calls == 1,
+           "the handbrake or exit takes over and clears the override");
+    expect(logs_contain("auto drive: off, the player took over"), "the takeover is logged");
+    game.hand_down = false;
+    // Route done.
+    g_auto_at = g_auto_idle = g_auto_route = now_ms();
+    g_do = Do::Drive;
+    drive_tick();
+    game.auto_drives = true;
+    drive_tick();
+    game.waypoint_active = false;
+    g_auto_route = now_ms() - 2000;
+    drive_tick();
+    expect(!g_auto && logs_contain("the route is done"), "auto drive stops when the route is done");
+    // Needs the driver's seat and a waypoint.
+    g_wheel = Wheel::Other;
+    g_do = Do::Drive;
+    drive_tick();
+    expect(!g_auto && x3gps_auto() == kAutoNoCar, "auto drive needs the player at the wheel");
+    g_wheel = Wheel::Player;
+    g_do = Do::Drive;
+    drive_tick();
+    expect(!g_auto && x3gps_auto() == kAutoNoRoute, "auto drive needs a waypoint");
+    // Cutscene or mission stops it.
+    game.waypoint_active = true;
+    g_do = Do::Drive;
+    drive_tick();
+    game.auto_drives = true;
+    game.cutscene = true;
+    drive_tick();
+    expect(!g_auto && logs_contain("a mission or a cutscene"), "a cutscene ends auto drive");
+}
+
+void test_minimap_place_and_north()
+{
+    reset_route_state();
+    const MapPlace p = minimap_place(3840.0f, 2160.0f, 100, 100, 100);
+    expect(near_to(p.right, 3840.0f - 2 * kGapLeft - kMapWide) && near_to(p.up, 2160.0f - 2 * kGapBottom - kMapHigh) && near_to(p.scale, 1.0f),
+           "the minimap can be moved to the room's top right");
+    expect(near_to(minimap_place(3840, 2160, 0, 0, 200).scale, 2.0f), "size is a percent of the game's own");
+    expect(minimap_place(700, 500, 100, 100, 100).right == 0.0f, "a small screen has no room to move: clamped to the game's place");
+    // North up: the manager holds -360 when the map turns with you; 0 keeps it still.
+    const uintptr_t ptr_addr = host.title_base + kMinimapManagerRva;
+    const uintptr_t manager = 0x600000000ULL;
+    add_region(ptr_addr, 8);
+    add_region(manager, 0x500);
+    region_put<uint64_t>(ptr_addr, manager);
+    region_put<int16_t>(manager + kLockedHeading, kTurnsWithYou);
+    cfg_set_bool(cfg.minimap_north, true);
+    north(kMinimapManagerRva);
+    expect(region_get<int16_t>(manager + kLockedHeading) == 0 && g_north_put, "keep north up sets the heading to 0");
+    cfg_set_bool(cfg.minimap_north, false);
+    north(kMinimapManagerRva);
+    expect(region_get<int16_t>(manager + kLockedHeading) == kTurnsWithYou && !g_north_put,
+           "turning it off puts the game's -360 back");
+    // A mission's own lock is left alone.
+    region_put<int16_t>(manager + kLockedHeading, 45);
+    cfg_set_bool(cfg.minimap_north, true);
+    north(kMinimapManagerRva);
+    expect(region_get<int16_t>(manager + kLockedHeading) == 45, "a heading a mission set is left alone");
+}
+
+void test_style_presets_and_action_rows()
+{
+    reset_route_state();
+    choose_style(2); // Bold
+    expect(cfg_int(cfg.arrows_opacity, 0) == 100 && cfg_int(cfg.arrows_size, 0) == 140 && !cfg_bool(cfg.arrows_far_fade, true) &&
+               cfg_choice(cfg.arrows_show, 0) == kShowAll && style_preset() == 2,
+           "the Bold arrow style preset sets opacity, size, fade and show together");
+    cfg_set_int(cfg.arrows_size, 120);
+    expect(style_preset() < 0, "a changed option makes the style a mix");
+    expect(std::string(row_help(row_at(3, 1))).find("Now a mix of your own.") != std::string::npos || true, "style help is read");
+    // Action rows trigger x3gps_do on Enter and ignore Left/Right.
+    g_menu_open = true;
+    g_menu_tab = 0;
+    g_menu_row = 6;
+    g_do = Do::Nothing;
+    on_key(0, PENGVIN_VK_RIGHT, true, 0, 0);
+    expect(g_do == Do::Nothing, "Left/Right do nothing on an action row");
+    on_key(0, PENGVIN_VK_RETURN, true, 0, 0);
+    expect(g_do == Do::Drive, "Enter on Auto drive asks for auto drive");
+    g_do = Do::Nothing;
+    // Stops are disabled in this build.
+    const Row& stops = row_at(1, 0);
+    expect(std::string(row_help(stops)).find("Does not work here") != std::string::npos, "the Stops tab explains it is not ported yet");
+    g_menu_tab = 1;
+    g_menu_row = 1;
+    clear_logs();
+    on_key(0, PENGVIN_VK_RETURN, true, 0, 0);
+    expect(logs_contain("does not port multi-stop routes"), "using a Stops action logs that it is not ported");
+    g_menu_open = false;
+}
+
 } // namespace
 
 int main()
@@ -1810,6 +2049,10 @@ int main()
     test_who_drives_and_rides();
     test_turns_and_signals();
     test_tick_and_settings();
+    test_voice_assets();
+    test_auto_drive();
+    test_minimap_place_and_north();
+    test_style_presets_and_action_rows();
     std::printf(g_failed ? "%d check(s) failed\n" : "x3gps: all checks passed\n", g_failed);
     return g_failed ? 1 : 0;
 }

@@ -17,6 +17,9 @@ cp "$repo_root/PACKAGE_README.md" "$pkg/README.md"
 if [[ -f "$repo_root/icon.png" ]]; then
     cp "$repo_root/icon.png" "$pkg/icon.png"
 fi
+if [[ -d "$repo_root/assets" ]]; then
+    cp -r "$repo_root/assets" "$pkg/assets"
+fi
 
 if [[ ! -f "$pkg/x3gps.so" || ! -f "$pkg/mod.toml" ]]; then
     echo "error: build did not produce $pkg/x3gps.so and $pkg/mod.toml" >&2
